@@ -37,7 +37,7 @@ import {
 } from './fixtures.js?v=20261204b';
 import { Viewer } from './viewer.js?v=20261204h';
 import { projectFromEkkd } from './ekkd.js?v=20261204h';
-import { setupTechEditor } from './techEditor.js?v=20261207c';
+import { setupTechEditor } from './techEditor.js?v=20261207d';
 import { toBazisSceneScript } from './bazisScene.js?v=20261204h';
 import { snapFixture, resolveFixtures, resolveFixture, adaptModule, wallMountAt, wallMountedFixturePose } from './placement.js?v=20261204d';
 import {
@@ -53,8 +53,8 @@ import {
   readObjSources, exportUserObjectsBlob, importUserObjectsFile,
 } from './userObjects.js?v=20261127k';
 import { openUserObjectDialog, pickFiles } from './userObjectsUi.js?v=20261127k';
-import { gatePage } from './authGate.js?v=20261207c';
-import { currentUser } from './auth.js?v=20261207c';
+import { gatePage } from './authGate.js?v=20261207d';
+import { currentUser } from './auth.js?v=20261207d';
 import {
   loadSiteSettings, applySiteSettingsToDom, applySiteSettingsToProject, getSiteSettings,
 } from './siteSettings.js?v=20261127h';

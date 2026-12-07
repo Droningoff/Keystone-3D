@@ -14,7 +14,7 @@ import {
   TYPOLOGIES, RULES, RULES_DEFAULT, applyRules, resetRules, cloneRules,
 } from './rules.js?v=20261028v2b';
 import { generateModule } from './generator.js?v=20261028v2b';
-import { gatePage } from '../authGate.js?v=20261207a';
+import { gatePage } from '../authGate.js?v=20261207d';
 
 const $ = (s) => document.querySelector(s);
 const STORE = 'furniture-module-ctor-v2-doc';

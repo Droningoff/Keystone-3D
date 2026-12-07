@@ -1,6 +1,7 @@
 // Общий гейт входа для index / module / admin страниц.
-import { requireAuth, bindAuthChrome, canAccessOrders, homePage } from './auth.js?v=20261207c';
+import { requireAuth, bindAuthChrome, canAccessOrders, homePage } from './auth.js?v=20261207d';
 import { loadSiteSettings, applySiteSettingsToDom } from './siteSettings.js?v=20261127h';
+import { onPublicPages } from './publicPreview.js?v=20261207d';
 
 const OVERLAY_HTML = `
 <div id="authOverlay" class="auth-overlay" hidden>
@@ -13,7 +14,9 @@ const OVERLAY_HTML = `
   <form id="authForm" class="auth-card" autocomplete="on">
     <span class="auth-brand">Кухонный двор</span>
     <h1>Keystone-3D</h1>
-    <p class="muted">Вход для сотрудников организации</p>
+    ${onPublicPages
+      ? '<p class="muted">Публичное демо. Изменения хранятся в этом браузере.</p><p class="muted">Логин и пароль<br><code>user / user123</code> · <code>admin / admin123</code><br><code>tech / tech-demo</code></p>'
+      : '<p class="muted">Вход для сотрудников организации</p>'}
     <label>Логин <input id="authLogin" name="username" autocomplete="username" required></label>
     <label>Пароль <input id="authPassword" type="password" name="password" autocomplete="current-password" required></label>
     <p id="authError" class="auth-error" role="alert"></p>
