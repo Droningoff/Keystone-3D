@@ -1,7 +1,10 @@
+import { onPublicPages, previewAuth } from './publicPreview.js?v=20261207d';
+
 const roleNames = { admin: 'администратор', user: 'пользователь', tech: 'техменеджер' };
 let session = null;
 
 export async function authRequest(path, method = 'GET', body) {
+  if (onPublicPages) return previewAuth(path, method, body);
   const options = { method, cache: 'no-store' };
   if (body !== undefined) {
     options.headers = { 'Content-Type': 'application/json' };

@@ -1,5 +1,5 @@
-import { gatePage } from './authGate.js?v=20261207a';
-import { authRequest } from './auth.js?v=20261207a';
+import { gatePage } from './authGate.js?v=20261207d';
+import { authRequest } from './auth.js?v=20261207d';
 import {
   loadSiteSettings, getSiteSettings, saveSiteSettingsOverride,
   exportSiteSettingsJson, clearSiteSettingsOverride,

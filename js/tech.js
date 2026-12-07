@@ -1,5 +1,5 @@
-import { techJson, techOrder, TECH_STATUSES } from './techApi.js?v=20261204h';
-import { getSession, bindAuthChrome, canAccessOrders } from './auth.js?v=20261207a';
+import { techDownloadLink, techJson, techOrder, TECH_STATUSES } from './techApi.js?v=20261207d';
+import { getSession, bindAuthChrome, canAccessOrders } from './auth.js?v=20261207d';
 
 const $ = (id) => document.getElementById(id);
 let nextOffset = null;
@@ -22,7 +22,7 @@ function renderOrder(order) {
   const bazis = row.insertCell();
   if (order.work.bazis) {
     const model = document.createElement('a');
-    model.href = '/api/tech/' + techOrder(order.id) + '/bazis';
+    techDownloadLink(model, techOrder(order.id) + '/bazis', order.work.bazis.name, (text) => message(text, true));
     model.textContent = order.work.bazis.sceneRevision === order.work.sceneRevision ? 'Скачать .b3d' : 'Предыдущая .b3d';
     bazis.append(model);
   } else bazis.textContent = '—';
@@ -71,7 +71,9 @@ function showQueue(user) {
   $('techSceneLink').hidden = user.role !== 'admin';
   $('techQueue').hidden = false;
   $('techNotice').hidden = !user.preview;
-  if (user.preview) $('techNotice').textContent = 'Проверочная очередь из выбранных заказов УПП. Рабочие статусы сохраняются в Keystone-3D.';
+  if (user.preview) $('techNotice').textContent = user.publicPreview
+    ? 'Здесь показаны вымышленные заказы. Сцены, модели и статусы сохраняются в этом браузере.'
+    : 'Проверочная очередь из выбранных заказов УПП. Рабочие статусы сохраняются в Keystone-3D.';
   return load(true);
 }
 

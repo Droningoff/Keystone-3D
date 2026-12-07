@@ -1,6 +1,6 @@
-import { techJson, techRequest, techOrder, TECH_STATUSES } from './techApi.js?v=20261204h';
+import { techDownloadLink, techJson, techRequest, techOrder, TECH_STATUSES } from './techApi.js?v=20261207d';
 import { ekkdScenes, projectFromEkkd } from './ekkd.js?v=20261204h';
-import { bindAuthChrome, canAccessOrders, currentUser, requireAuth } from './auth.js?v=20261207c';
+import { bindAuthChrome, canAccessOrders, currentUser, requireAuth } from './auth.js?v=20261207d';
 
 export async function setupTechEditor(orderId, editor) {
   const api = techOrder(orderId);
@@ -96,8 +96,8 @@ export async function setupTechEditor(orderId, editor) {
       for (const file of files) {
         const li = document.createElement('li');
         const download = document.createElement('a');
-        const url = '/api/tech/' + api + '/files/' + encodeURIComponent(file.id);
-        download.href = url;
+        techDownloadLink(download, api + '/files/' + encodeURIComponent(file.id), file.name,
+          (text) => { $('techImportMessage').textContent = text; });
         download.textContent = file.relativePath || file.name;
         li.append(download);
         if (/\.ekkd$/i.test(file.name)) {
