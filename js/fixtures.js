@@ -383,6 +383,43 @@ function _buildCommVent(THREE, g, f, dims) {
  * зеркалится по X, цвет экземпляра перекрывает материалы модели.
  * Если модели нет (удалена или каталог другого пользователя) — полупрозрачная коробка-заглушка.
  */
+function _buildHob(THREE, g, { w, d, h }) {
+  const casing = new THREE.Mesh(new THREE.BoxGeometry(w - 26, h - 5, d - 26), _mat(THREE, 0x282e35, 0.3, 0.6));
+  casing.position.set(0, -(h - 5) / 2, d / 2);
+  const trim = new THREE.Mesh(new THREE.BoxGeometry(w, 2, d), _mat(THREE, 0x737b80, 0.58, 0.35));
+  trim.position.set(0, 1, d / 2);
+  const glass = new THREE.Mesh(new THREE.BoxGeometry(w - 2, 4, d - 2), _mat(THREE, 0x13181e, 0.32, 0.18));
+  glass.position.set(0, 4, d / 2);
+  g.add(casing, trim, glass);
+
+  const marks = new THREE.MeshBasicMaterial({ color: 0x9ca5ac });
+  const ring = (radius, x, z, stroke = 1.15) => {
+    const mesh = new THREE.Mesh(new THREE.TorusGeometry(radius, stroke, 5, 64), marks);
+    mesh.rotation.x = -Math.PI / 2;
+    mesh.position.set(x, 6.4, z);
+    g.add(mesh);
+  };
+  const scale = Math.min(w / 590, d / 520);
+  const zones = [[-0.24, 0.25, 77], [0.24, 0.25, 92], [-0.24, 0.65, 103], [0.24, 0.65, 72]];
+  for (const [x, z, r] of zones) ring(r * scale, x * w, z * d);
+  ring(72 * scale, -0.24 * w, 0.65 * d, 0.9);
+  const controls = 0.91 * d;
+  for (const [x, plus] of [[-0.16 * w, false], [0.16 * w, true]]) {
+    const bar = new THREE.Mesh(new THREE.BoxGeometry(15 * scale, 0.7, 1.8 * scale), marks);
+    bar.position.set(x, 6.4, controls);
+    g.add(bar);
+    if (plus) {
+      const vertical = bar.clone();
+      vertical.rotation.y = Math.PI / 2;
+      g.add(vertical);
+    }
+  }
+  ring(6 * scale, 0.3 * w, controls, 1);
+  const light = new THREE.Mesh(new THREE.BoxGeometry(3, 0.8, 8), new THREE.MeshBasicMaterial({ color: 0xd95147 }));
+  light.position.set(0, 6.4, controls);
+  g.add(light);
+}
+
 function _buildUserObj(THREE, g, f, dims) {
   const { w, d, h } = dims;
   const onWall = isUserObjWall(f);
@@ -465,6 +502,8 @@ export function buildFixtureMesh(THREE, f) {
     _buildCommVent(THREE, g, { ...f, type }, dims);
   } else if (def.kind === 'userobj') {
     _buildUserObj(THREE, g, f, dims);
+  } else if (type === 'hob_60') {
+    _buildHob(THREE, g, dims);
   } else {
     const body = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), mat);
     body.position.set(0, h / 2, d / 2);
@@ -476,23 +515,6 @@ export function buildFixtureMesh(THREE, f) {
       );
       glass.position.set(0, h / 2, d + 2);
       g.add(glass);
-    }
-    if (type === 'hob_60') {
-      const plate = new THREE.Mesh(
-        new THREE.BoxGeometry(w, 8, d),
-        new THREE.MeshStandardMaterial({ color: 0x111111, metalness: 0.6, roughness: 0.3 }),
-      );
-      plate.position.set(0, 8, d / 2);
-      const burners = [];
-      for (const [bx, bz] of [[-120, -100], [120, -100], [-120, 100], [120, 100]]) {
-        const b = new THREE.Mesh(
-          new THREE.CylinderGeometry(70, 70, 6, 24),
-          new THREE.MeshStandardMaterial({ color: 0x333333 }),
-        );
-        b.position.set(bx, 14, d / 2 + bz);
-        burners.push(b);
-      }
-      g.add(plate, ...burners);
     }
     if (type === 'fridge_60') {
       const line = new THREE.Mesh(new THREE.BoxGeometry(w - 20, 4, 4), new THREE.MeshStandardMaterial({ color: 0x999999 }));

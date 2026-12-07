@@ -1,0 +1,22 @@
+:root { color-scheme: light; font-family: system-ui, sans-serif; color: #17292c; background: #f3f6f5; }
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body { margin: 0; }
+.tech-page { max-width: 1160px; margin: auto; padding: 28px clamp(14px, 4vw, 48px) 48px; }
+.tech-header, .tech-toolbar { display: flex; justify-content: space-between; align-items: center; gap: 12px; }
+.tech-brand { color: #176358; font-weight: 700; margin: 0 0 5px; }
+h1 { margin: 0 0 20px; letter-spacing: -.025em; font-size: clamp(24px, 4vw, 34px); }
+h2 { font-size: 18px; }
+button, select { font: inherit; padding: 8px 11px; border: 1px solid #bacbc7; border-radius: 6px; background: white; color: inherit; }
+button { cursor: pointer; }
+button:disabled, select:disabled { cursor: default; opacity: .65; }
+.tech-notice { padding: 10px 12px; background: #e2eee9; border-radius: 6px; }
+.tech-table { overflow-x: auto; background: white; border: 1px solid #d5e0dc; border-radius: 10px; }
+table { width: 100%; border-collapse: collapse; font-size: 14px; text-align: left; }
+th, td { padding: 11px 14px; white-space: nowrap; border-bottom: 1px solid #e4ebe8; }
+th { background: #eaf1ee; }
+tr:last-child td { border-bottom: 0; }
+a { color: #125c52; }
+#techMore { margin-top: 12px; }
+.tech-message { min-height: 1.4em; font-size: 14px; }
+.tech-message.error { color: #a12525; }

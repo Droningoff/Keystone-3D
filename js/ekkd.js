@@ -3,7 +3,7 @@
  * Берёт Room (контур, высота, толщина стен), DW (двери/окна) и «Короб» из Objects.
  * Координаты eKKD — метры; у нас — мм. Ось плана: X / Z (вторая координата point).
  */
-import { newProject, defaultRoom } from './model.js?v=20261124ap';
+import { createModule, newProject, defaultRoom } from './model.js?v=20261204h';
 import { newOpening, newObstacle, ensureAdvancedFields, syncSimpleAABB } from './roomGeom.js?v=20261127n';
 
 const m2mm = (v) => Math.round((+v || 0) * 1000);
@@ -149,19 +149,73 @@ function parseKorobs(objectsEl, roomH) {
  * @param {string} xmlTextStr
  * @returns {{ room: object, name: string, orderNum: string, meta: object }}
  */
-export function parseEkkd(xmlTextStr) {
+const OUTLINE_TYPES = new Map([
+  ['4', 'outline_base'], ['5', 'outline_tall'], ['6', 'outline_wall'],
+]);
+
+function readScene(xmlTextStr) {
   const doc = new DOMParser().parseFromString(xmlTextStr, 'text/xml');
   if (doc.querySelector('parsererror')) {
     throw new Error('Файл не является корректным XML / eKKD');
   }
-  // корневой Scene (не вложенный Scene2)
-  const root = doc.documentElement?.tagName === 'Scene' ? doc.documentElement : doc.querySelector('Scene');
-  const scene = root || doc.documentElement;
+  return doc.documentElement?.tagName === 'Scene' ? doc.documentElement : doc.querySelector('Scene') || doc.documentElement;
+}
+
+function field(node, name) {
+  return Array.from(node.children).find((child) => child.tagName === name)?.textContent.trim() || '';
+}
+
+function sceneObjects(scene) {
+  return Array.from(scene.querySelectorAll(':scope > Objects > KITCHENITEM'))
+    .filter((node) => OUTLINE_TYPES.has(field(node, 'ObjectType')));
+}
+
+export function ekkdScenes(xmlTextStr) {
+  const root = readScene(xmlTextStr);
+  return [root, ...root.querySelectorAll(':scope > Scene2')].map((scene, index) => ({
+    index, modules: sceneObjects(scene).length,
+  }));
+}
+
+function parseOutlineModules(scene, ox, oz) {
+  const modules = [], skipped = [];
+  for (const [index, node] of sceneObjects(scene).entries()) {
+    const type = OUTLINE_TYPES.get(field(node, 'ObjectType'));
+    const name = field(node, 'ITEMNAME');
+    const [width, height, depth] = ['WIDTH', 'HEIGHT', 'DEPTH'].map((key) => Number(field(node, key)));
+    const tr = field(node, 'translation').split(/\s+/).map(Number);
+    const rot = field(node, 'rotation').split(/\s+/).map(Number);
+    const [, ay, , radians] = rot;
+    if (![width, height, depth].every((v) => Number.isFinite(v) && v > 0)
+      || tr.length !== 3 || !tr.every(Number.isFinite) || rot.length !== 4 || !rot.every(Number.isFinite)
+      || (Math.abs(radians) > 0.00001 && Math.abs(ay) < 0.999)) {
+      skipped.push(name || `Модуль ${index + 1}`);
+      continue;
+    }
+    // В eKitchen X/Z указывают на центр основания. В Keystone опора — задний левый угол.
+    const degrees = Math.round(radians * Math.sign(ay) * 180000 / Math.PI) / 1000;
+    const a = degrees * Math.PI / 180;
+    const round = (v) => Math.round(v * 1000) / 1000;
+    const x = round(tr[0] * 1000 - ox - (width * Math.cos(a) + depth * Math.sin(a)) / 2);
+    const z = round(tr[2] * 1000 - oz - (-width * Math.sin(a) + depth * Math.cos(a)) / 2);
+    const module = createModule(type, x, { width, height, depth, elev: round(tr[1] * 1000) }, {}, { x, z, rot: degrees });
+    module.name = name;
+    modules.push(module);
+  }
+  return { modules, skipped };
+}
+
+export function parseEkkd(xmlTextStr, { withModules = false, sceneIndex } = {}) {
+  const root = readScene(xmlTextStr);
+  const scenes = [root, ...root.querySelectorAll(':scope > Scene2')];
+  const index = sceneIndex ?? (withModules && !sceneObjects(root).length ? Math.max(0, scenes.findIndex((scene) => sceneObjects(scene).length)) : 0);
+  const scene = scenes[index];
+  if (!scene) throw new Error('Выбранная сцена отсутствует в eKKD');
   let roomEl = null;
   for (const c of scene.children || []) {
     if (c.tagName === 'Room') { roomEl = c; break; }
   }
-  if (!roomEl) roomEl = doc.querySelector('Room');
+  if (!roomEl && scene !== root) roomEl = root.querySelector(':scope > Room');
   if (!roomEl) throw new Error('В файле нет блока <Room>');
 
   const rawPts = parseRoomPoints(roomEl);
@@ -212,6 +266,7 @@ export function parseEkkd(xmlTextStr) {
     x: Math.round(+ob.x - ox),
     z: Math.round(+ob.z - oz),
   }));
+  const { modules, skipped } = withModules ? parseOutlineModules(scene, ox, oz) : { modules: [], skipped: [] };
 
   const xs = plan.map((p) => p.x), zs = plan.map((p) => p.z);
   const room = {
@@ -236,15 +291,16 @@ export function parseEkkd(xmlTextStr) {
   syncSimpleAABB(room);
 
   const orderNum = xmlText(scene, 'AdditionalInfo > OrderNum')
-    || xmlText(doc, 'OrderNum');
+    || xmlText(root, 'OrderNum');
   const customer = xmlText(scene, 'AdditionalInfo > CustomerName')
-    || xmlText(doc, 'CustomerName');
-  const sceneName = xmlText(scene, 'SceneName') || xmlText(doc, 'SceneName');
+    || xmlText(root, 'CustomerName');
+  const sceneName = xmlText(scene, 'SceneName') || xmlText(root, 'SceneName');
   const base = sceneName.split(/[/\\]/).pop()?.replace(/\.ekkd$/i, '') || '';
   const name = orderNum || customer || base || 'Импорт eKKD';
 
   return {
     room,
+    modules,
     name,
     orderNum,
     meta: {
@@ -254,17 +310,20 @@ export function parseEkkd(xmlTextStr) {
       verts: plan.length,
       openings: openings.length,
       obstacles: obstacles.length,
+      modules: modules.length,
+      skippedModules: skipped,
+      sceneIndex: index,
     },
   };
 }
 
 /** Новый проект Keystone из текста .ekkd */
-export function projectFromEkkd(xmlTextStr, fileName = '') {
-  const parsed = parseEkkd(xmlTextStr);
+export function projectFromEkkd(xmlTextStr, fileName = '', options) {
+  const parsed = parseEkkd(xmlTextStr, options);
   const p = newProject();
   p.name = parsed.name || fileName.replace(/\.ekkd$/i, '') || p.name;
   p.room = parsed.room;
-  p.modules = [];
+  p.modules = parsed.modules;
   p.fixtures = [];
   p.settings = { ...p.settings, sourceEkkd: fileName || null };
   return { project: p, meta: parsed.meta };

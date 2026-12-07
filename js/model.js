@@ -11,7 +11,8 @@ import { MATERIALS } from './catalog.js?v=20261028m';
 import { libPanels, libModuleData } from './samolet.js?v=20261029j';
 import {
   isAdvanced, ensureAdvancedFields, unifyRoomPlan, ceilingHeightAt, footprintInsideRoom, roomOutline,
-} from './roomGeom.js?v=20261127n';
+  roomWallSegments, planAtHeight, volumeFootprintInsideRoom,
+} from './roomGeom.js?v=20261204h';
 
 export const th = (id) => (MATERIALS[id] || MATERIALS.ldsp16_white).t;
 
@@ -74,15 +75,20 @@ export const MODULE_TYPES = {
   wardrobe:     { title: 'Шкаф распашной',    row: 'floor', gen: 'wardrobe', p: { width: 900, height: 2400, depth: 600, plinth: 70, elev: 0, shelves: 4, doors: 'auto', drawers: 0, hinge: 'left', rod: true, antresol: 450 } },
   // Модуль из библиотеки «Самолет»: геометрия и фурнитура — из исходного .b3d (см. samolet.js)
   lib:          { title: 'Модуль Самолет',    row: 'floor', gen: 'lib', hidden: true, p: { width: 600, height: 720, depth: 560, plinth: 0, elev: 0 } },
+  outline_base: { title: 'Нижний габарит', row: 'floor', gen: 'outline', hidden: true, p: { width: 600, height: 870, depth: 560, elev: 0 } },
+  outline_wall: { title: 'Верхний габарит', row: 'wall', gen: 'outline', hidden: true, p: { width: 600, height: 720, depth: 300, elev: 1450 } },
+  outline_tall: { title: 'Габарит пенала', row: 'floor', gen: 'outline', hidden: true, p: { width: 600, height: 2100, depth: 560, elev: 0 } },
 };
 
 export const isLib = (m) => m?.type === 'lib';
+export const isOutlineModule = (m) => MODULE_TYPES[m?.type]?.gen === 'outline';
 /** Поведение модуля: base | wall | tall | wardrobe | panel */
 export const moduleGen = (m) => (isLib(m) ? m.p.kind : MODULE_TYPES[m.type]?.gen);
 /** Толщина фасада, выступающего за корпус (у lib-модулей уже входит в глубину) */
-export const frontT = (m) => (isLib(m) ? 0 : th(m.mat.front));
+export const frontT = (m) => (isLib(m) || isOutlineModule(m) ? 0 : th(m.mat.front));
 
 export const DEFAULT_MATS = { carcass: 'ldsp16_white', front: 'mdf18_white_gloss', back: 'hdf3_white' };
+export const DEFAULT_EDGE_WIDTH = 1.5;
 
 let seq = 1;
 export const newId = () => 'm' + Date.now().toString(36) + (seq++);
@@ -152,7 +158,8 @@ export function defaultRoom() {
     showWallDims: true, // мастер-флаг длин стен на 3D
     showHeightDim: true, // вертикальный размер высоты помещения
     showRoomEdges: false, // окантовка стен/пола/потолка линией (углы виднее)
-    edgeWidth: 4.5, // толщина окантовки, px (LineMaterial)
+    showModuleNumbers: true,
+    edgeWidth: DEFAULT_EDGE_WIDTH, // px (LineMaterial)
     showWallLens: { floor: true, mid: true, ceil: true }, // длины на уровнях
     // размеры модулей на 3D (как на эскизах eKitchen в режиме линий)
     showModuleDims: { w: true, d: true, h: true },
@@ -185,6 +192,7 @@ export function newProject() {
     settings: { gap: 2, countertop: true, topMat: 'top38_oak', topOverhang: 30 },
     modules: [],
     fixtures: [],
+    countertops: [],
   };
 }
 
@@ -230,7 +238,8 @@ export function migrateProject(prj) {
   if (prj.room.showWallDims == null) prj.room.showWallDims = true;
   if (prj.room.showHeightDim == null) prj.room.showHeightDim = true;
   if (prj.room.showRoomEdges == null) prj.room.showRoomEdges = false;
-  if (prj.room.edgeWidth == null || !Number.isFinite(+prj.room.edgeWidth)) prj.room.edgeWidth = 4.5;
+  if (prj.room.edgeWidth == null || !Number.isFinite(+prj.room.edgeWidth)) prj.room.edgeWidth = DEFAULT_EDGE_WIDTH;
+  if (!Array.isArray(prj.countertops)) prj.countertops = [];
   if (!prj.room.showWallLens || typeof prj.room.showWallLens !== 'object') {
     prj.room.showWallLens = { floor: true, mid: true, ceil: true };
   } else {
@@ -272,6 +281,8 @@ export function migrateProject(prj) {
       appliances: true, communications: true, furniture: true,
     };
   }
+  if (prj.room.showModuleNumbers == null) prj.room.showModuleNumbers = prj.room.layers.furniture !== false;
+  prj.room.layers.furniture = true;
   if (!prj.room.wallColors || typeof prj.room.wallColors !== 'object') prj.room.wallColors = {};
   // единый редактор BPlanner: всегда полигон
   unifyRoomPlan(prj.room);
@@ -291,6 +302,7 @@ function hingesFor(h) { return h <= 900 ? 2 : h <= 1600 ? 3 : h <= 2000 ? 4 : 5;
 
 // Генерация панелей модуля в локальных координатах (x от левого края модуля)
 export function genModule(m, settings = {}) {
+  if (isOutlineModule(m)) return { panels: [], extras: [], hw: {} };
   if (isLib(m)) {
     const panels = libPanels(m);
     const extras = [];
@@ -496,6 +508,34 @@ export function moduleLocalSize(m) {
   return { w: +m.p.width, h: +m.p.height, d: +m.p.depth + frontT(m), elev: +m.p.elev || 0 };
 }
 
+export function moduleFootprint(m) {
+  const { w, d } = moduleLocalSize(m);
+  return [[0, 0], [w, 0], [w, d], [0, d]].map(([x, z]) => localToWorld(m, x, 0, z));
+}
+
+export function moduleHitsObstacle(m, ob) {
+  const { h, elev } = moduleLocalSize(m);
+  if (Math.min(elev + h, +ob.y1) - Math.max(elev, +ob.y0) <= 0.5) return false;
+  const w = +ob.w, d = +ob.d;
+  const pose = { x: +ob.x + w / 2, z: +ob.z + d / 2, rot: +ob.rot || 0 };
+  const obstacle = [[-w / 2, -d / 2], [w / 2, -d / 2], [w / 2, d / 2], [-w / 2, d / 2]]
+    .map(([x, z]) => localToWorld(pose, x, 0, z));
+  return footprintsOverlap(moduleFootprint(m), obstacle);
+}
+
+function footprintsOverlap(a, b) {
+  for (const rect of [a, b]) {
+    for (const i of [1, 3]) {
+      const dx = rect[i].x - rect[0].x, dz = rect[i].z - rect[0].z;
+      const len = Math.hypot(dx, dz) || 1;
+      const project = (p) => (-dz * p.x + dx * p.z) / len;
+      const ap = a.map(project), bp = b.map(project);
+      if (Math.min(Math.max(...ap), Math.max(...bp)) - Math.max(Math.min(...ap), Math.min(...bp)) <= 0.5) return false;
+    }
+  }
+  return true;
+}
+
 export function moduleBox(m) {
   const { w, h, d, elev } = moduleLocalSize(m);
   const corners = [[0, elev, 0], [w, elev, 0], [0, elev + h, 0], [w, elev + h, 0], [0, elev, d], [w, elev, d], [0, elev + h, d], [w, elev + h, d]]
@@ -505,6 +545,33 @@ export function moduleBox(m) {
     y1: Math.min(...corners.map((p) => p.y)), y2: Math.max(...corners.map((p) => p.y)),
     z1: Math.min(...corners.map((p) => p.z)), z2: Math.max(...corners.map((p) => p.z)),
   };
+}
+
+/** Отступы проекции заднего ребра модуля от концов стены на высоте замера. */
+export function moduleWallClearance(room, m, edgeIndex = null) {
+  const { w, h, elev } = moduleLocalSize(m);
+  const y = Math.max(0, Math.min(elev + h, (+room.height || 2700) - 1));
+  const plan = planAtHeight(room, y);
+  const rear = [localToWorld(m, 0, y, 0), localToWorld(m, w, y, 0)];
+  const angle = (+m.rot || 0) * Math.PI / 180;
+  let best = null;
+  for (const wall of roomWallSegments(room)) {
+    if (edgeIndex != null && edgeIndex !== wall.edgeIndex) continue;
+    const a = plan[wall.edgeIndex], b = plan[(wall.edgeIndex + 1) % plan.length];
+    if (!a || !b) continue;
+    const length = Math.hypot(b.x - a.x, b.z - a.z);
+    if (length < 1) continue;
+    const tx = (b.x - a.x) / length, tz = (b.z - a.z) / length;
+    const nx = tz, nz = -tx;
+    const [left, end] = rear.map((p) => (p.x - a.x) * tx + (p.z - a.z) * tz).sort((p, q) => p - q);
+    const distance = rear.reduce((sum, p) => sum + (a.x - p.x) * nx + (a.z - p.z) * nz, 0) / 2;
+    if (edgeIndex == null && (distance < -30 || distance > 180 || end <= 0 || left >= length
+      || -nx * Math.sin(angle) - nz * Math.cos(angle) < Math.cos(Math.PI / 36))) continue;
+    if (!best || Math.abs(distance) < best.distance) {
+      best = { edgeIndex: wall.edgeIndex, a, tx, tz, nx, nz, length, left, end, y, distance: Math.abs(distance) };
+    }
+  }
+  return best;
 }
 
 // Панели остаются в локальных координатах модуля; трансформ — во вьюере и в скрипте Базиса.
@@ -527,17 +594,32 @@ export function buildProject(prj) {
     items.push({ module: m, index: idx + 1, title: moduleTitle(m), panels, extras: g.extras, hw: g.hw, removed });
   });
 
-  // Столешница: ряды base у стен A (rot≈0) и D (rot≈90)
+  // Ручные столешницы занимают место автоматических над исходными модулями.
+  const manualTops = prj.countertops || [];
+  const covered = new Set(manualTops.flatMap((top) => top.moduleIds || []));
+  const pushTop = (top, manual) => {
+    const { id, x, z, rot, width, depth, elev, thickness, mat } = top;
+    const module = { id, x, z, rot, p: { width, depth, height: thickness, elev }, mat: { front: mat }, open: {} };
+    const p = Hp('countertop', top.name || 'Столешница', 'top', 0, 0, width, depth, elev, mat, {});
+    p.t = thickness;
+    p.moduleId = id;
+    items.push({ module, virtual: true, countertop: { ...top, manual }, index: items.length + 1,
+      title: p.name, panels: [p], extras: [], hw: {}, removed: [] });
+  };
   if (prj.settings.countertop) {
     const oh = prj.settings.topOverhang ?? 30;
-    const pushTop = (gi, virtual, panelW, panelD, y) => {
-      const p = Hp(`countertop_${gi + 1}`, 'Столешница', 'top', 0, 0, panelW, panelD + oh, y, prj.settings.topMat, {});
-      p.moduleId = '__top';
-      items.push({ module: virtual, virtual: true, index: prj.modules.length + gi + 1, title: `Столешница ${panelW}`, panels: [p], extras: [], hw: {}, removed: [] });
+    const mat = prj.settings.topMat;
+    const pushAuto = (mods, x, z, rot, width) => {
+      pushTop({
+        id: '__top_' + mods[0].id, moduleIds: mods.map((m) => m.id), x, z, rot, width,
+        depth: Math.max(...mods.map((m) => +m.p.depth + frontT(m))) + oh,
+        elev: Math.max(...mods.map((m) => +m.p.elev + +m.p.height)),
+        mat, thickness: th(mat),
+      }, false);
     };
-    let topGi = 0;
-    const baseA = prj.modules
-      .filter((m) => moduleGen(m) === 'base' && Math.abs(+m.rot % 360) < 1 && Math.abs(+m.z) < 5)
+    const bases = prj.modules.filter((m) => moduleGen(m) === 'base' && !covered.has(m.id));
+    const baseA = bases
+      .filter((m) => Math.abs(+m.rot % 360) < 1 && Math.abs(+m.z) < 5)
       .sort((a, b) => a.x - b.x);
     const groupsA = [];
     for (const m of baseA) {
@@ -546,14 +628,11 @@ export function buildProject(prj) {
       else groupsA.push({ x1: +m.x, x2: +m.x + +m.p.width, mods: [m], z: +m.z });
     }
     for (const gr of groupsA) {
-      const depth = Math.max(...gr.mods.map((m) => +m.p.depth + frontT(m)));
-      const y = Math.max(...gr.mods.map((m) => +m.p.elev + +m.p.height));
-      const virtual = { id: '__top_' + topGi, x: gr.x1, z: gr.z, rot: 0, p: { width: gr.x2 - gr.x1, height: 0, depth: depth, elev: y }, mat: { front: prj.settings.topMat }, open: {} };
-      pushTop(topGi++, virtual, gr.x2 - gr.x1, depth, y);
+      pushAuto(gr.mods, gr.x1, gr.z, 0, gr.x2 - gr.x1);
     }
     // D / left: rot=90, origin на переднем краю; вдоль стены — по убыванию z
-    const baseD = prj.modules
-      .filter((m) => moduleGen(m) === 'base' && Math.abs((+m.rot % 360) - 90) < 1 && Math.abs(+m.x) < 5)
+    const baseD = bases
+      .filter((m) => Math.abs((+m.rot % 360) - 90) < 1 && Math.abs(+m.x) < 5)
       .sort((a, b) => b.z - a.z);
     const groupsD = [];
     for (const m of baseD) {
@@ -563,14 +642,10 @@ export function buildProject(prj) {
       else groupsD.push({ z2: +m.z, z1: zBack, mods: [m], x: +m.x });
     }
     for (const gr of groupsD) {
-      const depth = Math.max(...gr.mods.map((m) => +m.p.depth + frontT(m)));
-      const y = Math.max(...gr.mods.map((m) => +m.p.elev + +m.p.height));
-      const span = gr.z2 - gr.z1;
-      // origin столешницы — передний край группы (rot=90)
-      const virtual = { id: '__top_' + topGi, x: gr.x, z: gr.z2, rot: 90, p: { width: span, height: 0, depth: depth, elev: y }, mat: { front: prj.settings.topMat }, open: {} };
-      pushTop(topGi++, virtual, span, depth, y);
+      pushAuto(gr.mods, gr.x, gr.z2, 90, gr.z2 - gr.z1);
     }
   }
+  for (const top of manualTops) pushTop(top, true);
   return { items, issues: validate(prj, items) };
 }
 
@@ -585,12 +660,14 @@ export function validate(prj) {
   const clearance = +(room.fit?.wallCabClearance ?? 40);
   mods.forEach((m, i) => {
     const b = moduleBox(m), n = i + 1;
-    const corners = [
+    const corners = isOutlineModule(m) ? moduleFootprint(m) : [
       { x: b.x1, z: b.z1 }, { x: b.x2, z: b.z1 },
       { x: b.x1, z: b.z2 }, { x: b.x2, z: b.z2 },
     ];
     if (adv) {
-      if (!footprintInsideRoom(room, corners, 5))
+      const inside = isOutlineModule(m) ? volumeFootprintInsideRoom(room, corners, b.y1, b.y2)
+        : footprintInsideRoom(room, corners, 5);
+      if (!inside)
         issues.push({ level: 'error', moduleId: m.id, text: `Модуль ${n} выходит за контур комнаты` });
       const ys = corners.map((c) => ceilingHeightAt(room, c.x, c.z));
       const hMin = Math.min(...ys);
@@ -603,7 +680,7 @@ export function validate(prj) {
         issues.push({ level: 'error', moduleId: m.id, text: `Модуль ${n} выходит за пределы комнаты (${L}×${D})` });
       if (b.y2 > H) issues.push({ level: 'error', moduleId: m.id, text: `Модуль ${n} выше потолка (${b.y2} > ${H})` });
     }
-    if (!isLib(m) && (m.p.width < 150 || m.p.width > 1200)) issues.push({ level: 'warn', moduleId: m.id, text: `Модуль ${n}: нестандартная ширина ${m.p.width} мм` });
+    if (!isLib(m) && !isOutlineModule(m) && (m.p.width < 150 || m.p.width > 1200)) issues.push({ level: 'warn', moduleId: m.id, text: `Модуль ${n}: нестандартная ширина ${m.p.width} мм` });
     const T = th(m.mat.carcass);
     const divided = m.type === 'wardrobe' && m.p.rod && m.p.width >= 800;
     const span = divided ? Math.round(m.p.width / 2 - 1.5 * T) : m.p.width - 2 * T;
@@ -612,10 +689,26 @@ export function validate(prj) {
     if (k > 0 && (m.p.width - k * 2) / k > 600) issues.push({ level: 'warn', moduleId: m.id, text: `Модуль ${n}: дверь шире 600 мм` });
     for (let j = i + 1; j < mods.length; j++) {
       const c = moduleBox(mods[j]);
-      if (ov(b.x1, b.x2, c.x1, c.x2) && ov(b.y1, b.y2, c.y1, c.y2) && ov(b.z1, b.z2, c.z1, c.z2))
+      const overlap = ov(b.x1, b.x2, c.x1, c.x2) && ov(b.y1, b.y2, c.y1, c.y2) && ov(b.z1, b.z2, c.z1, c.z2);
+      if (overlap && ((!isOutlineModule(m) && !isOutlineModule(mods[j])) || footprintsOverlap(moduleFootprint(m), moduleFootprint(mods[j]))))
         issues.push({ level: 'error', moduleId: m.id, text: `Модули ${n} и ${j + 1} пересекаются` });
     }
     for (const op of room.openings || []) {
+      if (isOutlineModule(m) && op.edgeIndex != null) {
+        const bottom = +op.sill || 0, top = bottom + +op.height;
+        if (!ov(b.y1, b.y2, bottom, top)) continue;
+        const s = roomWallSegments(room).find((wall) => wall.edgeIndex === +op.edgeIndex);
+        if (!s) continue;
+        const tx = (s.x2 - s.x1) / s.len, tz = (s.z2 - s.z1) / s.len;
+        const off = +op.offset || 0, width = +op.width;
+        const start = { x: s.x1 + tx * off, z: s.z1 + tz * off };
+        const end = { x: start.x + tx * width, z: start.z + tz * width };
+        const inward = (p) => ({ x: p.x - s.nx * 40, z: p.z - s.nz * 40 });
+        if (width > 0 && footprintsOverlap(corners, [start, end, inward(end), inward(start)])) {
+          issues.push({ level: 'warn', moduleId: m.id, text: `Модуль ${n} перекрывает ${op.type === 'door' ? 'дверь' : 'окно'}` });
+        }
+        continue;
+      }
       const near = { back: b.z1 < 50, front: b.z2 > D - 50, left: b.x1 < 50, right: b.x2 > L - 50 }[op.wall];
       if (!near && !adv) continue;
       if (adv && op.edgeIndex == null && !near) continue;
@@ -627,7 +720,9 @@ export function validate(prj) {
     }
     for (const ob of room.obstacles || []) {
       const ox2 = +ob.x + +ob.w, oz2 = +ob.z + +ob.d;
-      if (ov(b.x1, b.x2, +ob.x, ox2) && ov(b.z1, b.z2, +ob.z, oz2) && ov(b.y1, b.y2, +ob.y0, +ob.y1))
+      const hit = isOutlineModule(m) ? moduleHitsObstacle(m, ob)
+        : ov(b.x1, b.x2, +ob.x, ox2) && ov(b.z1, b.z2, +ob.z, oz2) && ov(b.y1, b.y2, +ob.y0, +ob.y1);
+      if (hit)
         issues.push({ level: 'error', moduleId: m.id, text: `Модуль ${n} пересекается с «${ob.name || 'короб'}»` });
     }
   });
@@ -672,14 +767,21 @@ function _rangeOverlap(a1, a2, b1, b2, min = 20) {
   return Math.min(a2, b2) - Math.max(a1, b1) > min;
 }
 
+function dockAngleDiff(a, b) {
+  const delta = Math.abs(((+a.rot || 0) - (+b.rot || 0)) % 360);
+  return Math.min(delta, 360 - delta);
+}
+
+const DOCK_ANGLE_TOL = 5; // при стыковке модуль разворачивается по соседу
+
 /** Сосед с тем же rot вплотную к стороне host (local left/right). */
-export function sideOccupied(prj, hostId, side, tol = 6) {
+export function sideOccupied(prj, hostId, side, tol = 6, excludeId = null) {
   const h = prj.modules.find((q) => q.id === hostId);
   if (!h) return true;
   const { w, d, h: hh, elev } = moduleLocalSize(h);
   for (const o of prj.modules) {
-    if (o.id === hostId) continue;
-    if (Math.abs((+o.rot || 0) - (+h.rot || 0)) > 1) continue;
+    if (o.id === hostId || o.id === excludeId) continue;
+    if (dockAngleDiff(o, h) > 1) continue;
     const ow = moduleLocalSize(o);
     // нижний и навесной на одной стене не блокируют друг друга
     if (!_rangeOverlap(elev, elev + hh, ow.elev, ow.elev + ow.h, 40)) continue;
@@ -692,20 +794,20 @@ export function sideOccupied(prj, hostId, side, tol = 6) {
 }
 
 /** Занята ли верхняя/нижняя грань host (стек модулей). */
-export function faceOccupied(prj, hostId, face, tol = 8) {
-  if (face === 'left' || face === 'right') return sideOccupied(prj, hostId, face, tol);
+export function faceOccupied(prj, hostId, face, tol, excludeId = null) {
+  if (face === 'left' || face === 'right') return sideOccupied(prj, hostId, face, tol, excludeId);
   const h = prj.modules.find((q) => q.id === hostId);
   if (!h) return true;
   const hw = moduleLocalSize(h);
   for (const o of prj.modules) {
-    if (o.id === hostId) continue;
-    if (Math.abs((+o.rot || 0) - (+h.rot || 0)) > 1) continue;
+    if (o.id === hostId || o.id === excludeId) continue;
+    if (dockAngleDiff(o, h) > 1) continue;
     const ow = moduleLocalSize(o);
     const ol = worldToLocal(h, +o.x, +o.z);
     if (!_rangeOverlap(0, hw.w, ol.lx, ol.lx + ow.w, 40)) continue;
     if (!_rangeOverlap(0, hw.d, ol.lz, ol.lz + ow.d, 40)) continue;
-    if (face === 'top' && Math.abs(ow.elev - (hw.elev + hw.h)) <= tol) return true;
-    if (face === 'bottom' && Math.abs(hw.elev - (ow.elev + ow.h)) <= tol) return true;
+    if (face === 'top' && Math.abs(ow.elev - (hw.elev + hw.h)) <= (tol ?? 8)) return true;
+    if (face === 'bottom' && Math.abs(hw.elev - (ow.elev + ow.h)) <= (tol ?? 8)) return true;
   }
   return false;
 }
@@ -850,7 +952,7 @@ export function listDockSockets(prj, opt = {}) {
   for (const h of prj.modules) {
     if (!h || h.id === excludeId || h.id === mover?.id) continue;
     if (String(h.id).startsWith('__top')) continue;
-    if (mover && Math.abs((+h.rot || 0) - (+mover.rot || 0)) > 1) continue;
+    if (mover && dockAngleDiff(h, mover) > DOCK_ANGLE_TOL) continue;
     const { w, d, h: hh, elev } = moduleLocalSize(h);
     const ms = mover ? moduleLocalSize(mover) : null;
     const sameRow = !mover || moduleRow(h) === moduleRow(mover);
@@ -860,7 +962,7 @@ export function listDockSockets(prj, opt = {}) {
       const vZones = (ms && Math.abs(hh - ms.h) > 15) ? ['bottom', 'top'] : ['bottom'];
       const gap = vZones.length > 1 ? hh * 0.06 : 0;
       for (const side of ['left', 'right']) {
-        if (faceOccupied(prj, h.id, side)) continue;
+        if (faceOccupied(prj, h.id, side, undefined, mover?.id)) continue;
         const lx = side === 'left' ? -2 : w + 2;
         for (const vAlign of vZones) {
           const stripH = vZones.length > 1 ? (hh - gap) * 0.5 : hh;
@@ -897,7 +999,7 @@ export function listDockSockets(prj, opt = {}) {
 
     // —— стек верх ↔ низ ——
     for (const face of ['top', 'bottom']) {
-      if (faceOccupied(prj, h.id, face)) continue;
+      if (faceOccupied(prj, h.id, face, undefined, mover?.id)) continue;
       const hZones = (ms && Math.abs(w - ms.w) > 15) ? ['left', 'right'] : ['left'];
       const gap = hZones.length > 1 ? w * 0.06 : 0;
       for (const hAlign of hZones) {
@@ -941,7 +1043,7 @@ export function nearestDockSide(prj, moverId, hostId, preferWorldX = null, prefe
   const mover = prj.modules.find((q) => q.id === moverId);
   const host = prj.modules.find((q) => q.id === hostId);
   if (!mover || !host || mover.id === host.id) return null;
-  if (Math.abs((+mover.rot || 0) - (+host.rot || 0)) > 1) return null;
+  if (dockAngleDiff(mover, host) > DOCK_ANGLE_TOL) return null;
   const prefer = {
     x: preferWorldX ?? +mover.x,
     z: preferWorldZ ?? +mover.z,
@@ -950,11 +1052,11 @@ export function nearestDockSide(prj, moverId, hostId, preferWorldX = null, prefe
   const faces = [];
   if (moduleRow(mover) === moduleRow(host)) {
     for (const s of ['left', 'right']) {
-      if (!faceOccupied(prj, hostId, s)) faces.push(s);
+      if (!faceOccupied(prj, hostId, s, undefined, mover.id)) faces.push(s);
     }
   }
   for (const s of ['top', 'bottom']) {
-    if (!faceOccupied(prj, hostId, s)) faces.push(s);
+    if (!faceOccupied(prj, hostId, s, undefined, mover.id)) faces.push(s);
   }
   if (!faces.length) return null;
   let best = null, bestD = Infinity;
@@ -981,6 +1083,7 @@ export function applyDock(prj, moverId, socket) {
   const mover = prj.modules.find((q) => q.id === moverId);
   const host = prj.modules.find((q) => q.id === socket.hostId);
   if (!mover || !host || mover.id === host.id) return null;
+  if (dockAngleDiff(mover, host) > DOCK_ANGLE_TOL) return null;
   if (socket.pose?.x != null) return socket.pose;
   const face = socket.face || socket.side;
   return bestDockPose(mover, host, face, {

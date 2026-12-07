@@ -1,5 +1,5 @@
 // Общий гейт входа для index / module / admin страниц.
-import { requireAuth, bindAuthChrome, currentUser, isAdmin } from './auth.js?v=20261127h';
+import { requireAuth, bindAuthChrome, canAccessOrders, homePage } from './auth.js?v=20261207c';
 import { loadSiteSettings, applySiteSettingsToDom } from './siteSettings.js?v=20261127h';
 
 const OVERLAY_HTML = `
@@ -18,7 +18,6 @@ const OVERLAY_HTML = `
     <label>Пароль <input id="authPassword" type="password" name="password" autocomplete="current-password" required></label>
     <p id="authError" class="auth-error" role="alert"></p>
     <button type="submit" class="primary" style="width:100%">Войти</button>
-    <p class="muted" style="font-size:11px;margin-top:12px">Мягкая авторизация: без сервера. Смените пароль admin после первого входа.</p>
   </form>
 </div>`;
 
@@ -27,15 +26,17 @@ export function ensureAuthOverlay() {
   document.body.insertAdjacentHTML('afterbegin', OVERLAY_HTML);
 }
 
-export async function gatePage({ requireAdmin = false, redirectIfNotAdmin = 'index.html' } = {}) {
+export async function gatePage({ requireAdmin = false, orderEditor = false } = {}) {
   ensureAuthOverlay();
-  await loadSiteSettings();
-  applySiteSettingsToDom();
+  if (!orderEditor) {
+    await loadSiteSettings();
+    applySiteSettingsToDom();
+  }
   const user = await requireAuth();
-  bindAuthChrome();
-  if (requireAdmin && !isAdmin()) {
-    location.href = redirectIfNotAdmin;
+  if ((requireAdmin && user.role !== 'admin') || (orderEditor && !canAccessOrders(user)) || (!orderEditor && user.role === 'tech')) {
+    location.replace(homePage(user));
     return null;
   }
-  return user || currentUser();
+  bindAuthChrome(user);
+  return user;
 }

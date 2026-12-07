@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <title>Конструктор корпусной мебели</title>
-  <link rel="stylesheet" href="css/app.css?v=20261127o">
+  <link rel="stylesheet" href="css/app.css?v=20261207c">
   <script type="importmap">
   {
     "imports": {
@@ -19,6 +19,7 @@
     <div class="spacer"></div>
     <span id="authUserLabel" class="auth-user" title="Текущий пользователь"></span>
     <a class="btn-link" id="authAdminLink" href="admin.html?v=20261127h" hidden>Админ</a>
+    <a class="btn-link" id="authOrdersLink" href="tech.html" hidden>Заказы</a>
     <button type="button" id="authLogout" hidden>Выйти</button>
     <span id="modeBadge" class="mode-badge"></span>
     <span id="total" class="total"></span>
@@ -40,6 +41,38 @@
     <input type="file" id="fileEkkd" accept=".ekkd,.xml,text/xml" hidden>
     <input type="file" id="libImport" accept=".json" hidden>
   </header>
+  <section id="techEditorBar" class="tech-editor-bar" hidden aria-label="Работа с заказом">
+    <a href="tech.html">К заказам</a>
+    <strong id="techOrderTitle"></strong>
+    <button id="techFiles" type="button">Файлы заказа</button>
+    <button id="techSave" type="button" class="primary">Сохранить сцену</button>
+    <button id="techExport" type="button">Скрипт Базиса</button>
+    <button id="techAttach" type="button">Прикрепить .b3d</button>
+    <input id="techBazisFile" type="file" accept=".b3d" hidden>
+    <span id="techWorkState" role="status"></span>
+  </section>
+  <dialog id="techLogoutConfirm" class="tech-sources" aria-labelledby="techLogoutTitle">
+    <h2 id="techLogoutTitle">Выйти из аккаунта?</h2>
+    <p>В сцене есть несохранённые изменения. Чтобы сохранить их, останьтесь в редакторе и нажмите «Сохранить сцену».</p>
+    <form method="dialog" class="btnrow">
+      <button value="stay" autofocus>Остаться</button>
+      <button value="logout" class="danger">Выйти без сохранения</button>
+    </form>
+  </dialog>
+  <dialog id="techSources" class="tech-sources">
+    <form method="dialog"><button class="tech-close" value="cancel" aria-label="Закрыть">×</button></form>
+    <h2>Файлы заказа</h2>
+    <div id="techSourceFiles"></div>
+    <div id="techImportFields" hidden>
+      <label id="techVariantLabel">Вариант сцены <select id="techVariant"></select></label>
+      <div class="btnrow">
+        <button id="techRoomOnly" type="button">Только помещение</button>
+        <button id="techRoomModules" type="button" class="primary">Помещение и габариты</button>
+      </div>
+    </div>
+    <p id="techImportMessage" role="status"></p>
+    <button id="techDraw" type="button">Построить помещение с нуля</button>
+  </dialog>
 
   <main>
     <aside class="left">
@@ -63,8 +96,8 @@
           <button id="btnExportLib">Экспорт</button>
           <button id="btnImportLib">Импорт</button>
         </div>
-        <h3>Столешница</h3>
-        <label class="chk"><input type="checkbox" id="topOn"> Над нижними у задней стены</label>
+        <h3>Автоматические столешницы</h3>
+        <label class="chk"><input type="checkbox" id="topOn"> Над рядами нижних модулей</label>
         <label>Материал <select id="topMat"></select></label>
         <label class="chk"><input type="checkbox" id="showGrid" checked> Сетка 100/500 мм</label>
         <label>Габариты сцены
@@ -140,6 +173,7 @@
 
         <details class="room-block" open>
           <summary>Настройки отображения</summary>
+          <label class="chk"><input type="checkbox" id="showModuleNumbers" checked> Номера модулей на сцене</label>
           <label class="chk"><input type="checkbox" id="wallLettersShow" checked> Буквы стен (A, B, C…)</label>
           <label class="chk"><input type="checkbox" id="wallDimsShow" checked> Размеры длин стен</label>
           <div id="wallLenLevels" style="margin:4px 0 8px 14px">
@@ -154,8 +188,8 @@
           <label class="chk"><input type="checkbox" id="modDimH" checked> Высота модулей</label>
           <label class="chk"><input type="checkbox" id="showRoomEdges"> Окантовка углов (стены / пол / потолок)</label>
           <label id="edgeWidthWrap">Толщина окантовки
-            <input type="range" id="edgeWidth" min="1" max="12" step="0.5" value="4.5">
-            <span id="edgeWidthVal" class="muted">4.5</span>
+            <input type="range" id="edgeWidth" min="1" max="12" step="0.5" value="1.5">
+            <span id="edgeWidthVal" class="muted">1,5</span>
           </label>
           <label>Цвет пола <input type="color" id="floorColor" value="#cfc6b8"></label>
           <label>Цвет стен (общий) <input type="color" id="wallColor" value="#f6f4f0"></label>
@@ -186,6 +220,7 @@
           <summary>Конструкции</summary>
           <p class="muted">Клик — добавить в помещение.</p>
           <div id="constructionsLib" class="ctor-grid"></div>
+          <div class="btnrow"><button type="button" id="newCountertop">Добавить столешницу</button></div>
         </details>
 
         <details class="room-block" open>
@@ -337,6 +372,25 @@
 
     <section class="center">
       <div id="viewport" class="viewport" style="position:relative">
+        <div id="surfacePlacementBar" class="surface-placement-bar" role="group" aria-label="Установка объекта" hidden>
+          <label>Установка
+            <select id="placementSurface">
+              <option value="wall">К стене</option>
+              <option value="floor">На пол</option>
+              <option value="ceiling">К потолку</option>
+            </select>
+          </label>
+          <label id="placementFaceLabel" hidden>Грань
+            <select id="placementFace">
+              <option value="back">Задняя</option>
+              <option value="left">Левая</option>
+              <option value="right">Правая</option>
+              <option value="front">Передняя</option>
+            </select>
+          </label>
+          <button type="button" id="cancelSurfacePlacement">Отмена</button>
+          <span id="placementSurfaceHint"></span>
+        </div>
         <div id="viewCmdBar" class="view-cmd-bar" role="toolbar" aria-label="Камера и вид">
           <div class="view-cmd-group" title="Камера">
             <button type="button" data-cam="zoomIn" title="Приблизить">＋</button>
@@ -358,13 +412,20 @@
           <div class="view-cmd-group wall-view-btns" data-wall-views title="Проекции на стены"></div>
           <div class="view-cmd-sep"></div>
           <div class="view-cmd-group">
-            <button type="button" id="btnLinesBar" title="Черно-белый каркас">Линии</button>
+            <div class="line-view-menu">
+              <button type="button" id="btnLinesBar" aria-expanded="false" aria-controls="lineViewOptions">Линии <span aria-hidden="true">▾</span></button>
+              <div id="lineViewOptions" class="line-view-dropdown" hidden>
+                <button type="button" data-line-mode="wire" aria-pressed="false">С наполнением</button>
+                <button type="button" data-line-mode="visible" aria-pressed="false">Видимые контуры</button>
+                <button type="button" data-line-mode="off" hidden>Выключить линии</button>
+              </div>
+            </div>
             <button type="button" id="btnTapeBar" title="Рулетка: два клика по сцене — расстояние в мм. Esc — отмена / выкл.">Рулетка</button>
           </div>
         </div>
       </div>
       <div class="hint">
-        <b>Изометрия</b>: A/D и ◀▶ — влево/вправо · W/S и ▲▼ — приблизить/отдалить ·
+        <b>Изометрия</b>: A/D и ◀▶ — влево/вправо · W/S и ▲▼ — приблизить/отдалить · Ctrl+C — копия ·
         <b>Изнутри</b>: WASD/стрелки — ход · ПКМ — смотреть · панель внизу — камера и виды
       </div>
       <div class="cmd">
@@ -387,6 +448,6 @@
 
   <dialog id="specDlg"><div id="specBody"></div><form method="dialog"><button>Закрыть</button></form></dialog>
 
-  <script type="module" src="js/main.js?v=20261127t"></script>
+  <script type="module" src="js/main.js?v=20261207c"></script>
 </body>
 </html>

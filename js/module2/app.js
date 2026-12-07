@@ -14,7 +14,7 @@ import {
   TYPOLOGIES, RULES, RULES_DEFAULT, applyRules, resetRules, cloneRules,
 } from './rules.js?v=20261028v2b';
 import { generateModule } from './generator.js?v=20261028v2b';
-import { gatePage } from '../authGate.js?v=20261127g';
+import { gatePage } from '../authGate.js?v=20261207a';
 
 const $ = (s) => document.querySelector(s);
 const STORE = 'furniture-module-ctor-v2-doc';
@@ -782,7 +782,7 @@ function wire() {
 
 async function boot() {
   try {
-    await gatePage();
+    if (!await gatePage()) return;
   } catch (e) {
     console.error(e);
     return;

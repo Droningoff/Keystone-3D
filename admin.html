@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <title>Админ — Keystone-3D</title>
-  <link rel="stylesheet" href="css/app.css?v=20261127h">
+  <link rel="stylesheet" href="css/app.css?v=20261207a">
 </head>
 <body class="admin-page auth-locked">
   <header>
@@ -12,20 +12,20 @@
     <div class="spacer"></div>
     <span id="authUserLabel" class="auth-user"></span>
     <a class="btn-link" id="authAdminLink" href="admin.html?v=20261127g">Админ</a>
+    <a class="btn-link" id="authOrdersLink" href="tech.html" hidden>Заказы</a>
     <button type="button" id="authLogout" hidden>Выйти</button>
   </header>
 
   <main>
     <div class="admin-note">
-      Мягкий режим без сервера: изменения сохраняются в <b>localStorage этого браузера</b>.
-      Чтобы раздать всем сотрудникам — скачайте JSON и положите в папку <code>data/</code> на сервере.
+      Учётные записи сохраняются на сервере. Настройки сайта применяются в текущем браузере и доступны для выгрузки.
     </div>
 
     <h2>Пользователи</h2>
     <div class="admin-actions">
       <button type="button" id="admUserAdd" class="primary">+ Пользователь</button>
       <button type="button" id="admUsersExport">Скачать users.json</button>
-      <button type="button" id="admUsersReset">Сбросить локальных пользователей</button>
+      <button type="button" id="admUsersReload">Обновить список</button>
     </div>
     <table class="admin-table" id="admUsersTable">
       <thead>
@@ -84,6 +84,6 @@
     <p id="admStatus" class="muted" style="margin-top:20px"></p>
   </main>
 
-  <script type="module" src="js/admin.js?v=20261127g"></script>
+  <script type="module" src="js/admin.js?v=20261207a"></script>
 </body>
 </html>

@@ -35,6 +35,8 @@ const HTML = `
   <div class="pe-head">
     <b>Помещение — гибкий план</b>
     <span class="pe-hint" data-r="hint"></span>
+    <button type="button" data-a="undo" aria-label="Отменить действие на плане" title="Отменить · Ctrl+Z" disabled>↶</button>
+    <button type="button" data-a="redo" aria-label="Повторить действие на плане" title="Повторить · Ctrl+Y / Ctrl+Shift+Z" disabled>↷</button>
     <button data-a="cancel" title="Закрыть без изменений">×</button>
   </div>
   <div class="pe-body">
@@ -51,7 +53,7 @@ const HTML = `
     <div class="pe-side">
       <div class="btnrow">
         <button data-a="draw" class="primary">Рисовать</button>
-        <button data-a="undo" title="Backspace">Удалить последнюю</button>
+        <button data-a="removeEdge" title="Backspace">Удалить последнюю</button>
         <button data-a="clear" class="danger">Начать заново</button>
         <button class="primary" data-a="apply" title="Записать план в проект">Применить</button>
       </div>
@@ -206,6 +208,38 @@ export function openPlanEditorGraph({
   const R = (n) => back.querySelector(`[data-r="${n}"]`);
   const svg = R('svg');
   const liveLen = R('liveLen'), liveAng = R('liveAng');
+
+  const undoSteps = [], redoSteps = [];
+  function snapshot() {
+    const { levels, thick, flip, names, lv, mode, sel, activeVertex, refEdge, dirRef, lastAng } = st;
+    return {
+      plan: JSON.stringify({ levels, thick, flip, names }),
+      context: { lv, mode, sel, activeVertex, refEdge, dirRef, lastAng },
+    };
+  }
+  function record(before) {
+    const after = snapshot();
+    if (before.plan === after.plan) return;
+    undoSteps.push({ before, after });
+    if (undoSteps.length > 80) undoSteps.shift();
+    redoSteps.length = 0;
+  }
+  function restore(state) {
+    closePop();
+    Object.assign(st, JSON.parse(state.plan), state.context, {
+      order: null, typed: { len: null, ang: null }, lastClick: null,
+    });
+    g = L(st.lv).graph;
+    sideSig = '';
+    render();
+  }
+  function stepHistory(from, to, direction) {
+    if (st.press?.historyBefore) return;
+    const step = from.pop();
+    if (!step) return;
+    to.push(step);
+    restore(step[direction]);
+  }
 
   const size = () => ({ w: svg.clientWidth || 800, h: svg.clientHeight || 600 });
   const mmPx = () => st.view.w / size().w;
@@ -447,15 +481,17 @@ export function openPlanEditorGraph({
       if (!r) return;
       if (r.len < 10 || (st.typed.len == null && Number.isFinite(r.raw) && r.raw < 6 * mmPx())) return;
 
+      const before = snapshot();
       const newVId = addVertex(g, r10(r.Q.x), r10(r.Q.z));
       const edge = addEdge(g, st.activeVertex, newVId, false);
       if (edge) { edge.wid = newWallId(); edge.wstart = edge.from; }
-    st.typed = { len: null, ang: null };
-    st.refEdge = edge?.id || null;
-    st.activeVertex = newVId;
-    if (onFloor()) syncLevelsTopology();
-    sideSig = '';
-    render();
+      st.typed = { len: null, ang: null };
+      st.refEdge = edge?.id || null;
+      st.activeVertex = newVId;
+      if (onFloor()) syncLevelsTopology();
+      record(before);
+      sideSig = '';
+      render();
     } finally {
       committing = false;
     }
@@ -471,11 +507,12 @@ export function openPlanEditorGraph({
     render();
   }
 
-  function undoEdge() {
+  function removeLastEdge() {
     if (!onFloor()) return hint('Удалять стены можно только на уровне «Пол»');
     if (!g.edges.length) return;
     const last = g.edges[g.edges.length - 1];
     if (last.lock) return hint('Последняя стена зафиксирована — снимите «Фикс.»');
+    const before = snapshot();
     const keep = last.from;
     undoLastEdge(g);
     if (st.mode === 'draw') {
@@ -484,6 +521,7 @@ export function openPlanEditorGraph({
     }
     if (!g.edges.length && st.mode === 'edit') st.mode = g.vertices.length ? 'draw' : 'start';
     syncLevelsTopology();
+    record(before);
     sideSig = '';
     render();
   }
@@ -577,6 +615,7 @@ export function openPlanEditorGraph({
   }
 
   function popOk() {
+    const before = snapshot();
     const kind = pop.dataset.kind, id = pop.dataset.id;
     const num = (sel) => {
       const s = pop.querySelector(sel)?.value?.trim().replace(',', '.');
@@ -594,6 +633,7 @@ export function openPlanEditorGraph({
       const v = num('[data-p="ang"]');
       if (ce && v != null && Math.abs(v - cornerAngle(id).ang) >= 0.05) applyCornerAngle(id, v);
     }
+    record(before);
     sideSig = '';
     closePop();
   }
@@ -896,7 +936,9 @@ export function openPlanEditorGraph({
     const btnDraw = back.querySelector('[data-a="draw"]');
     btnDraw.textContent = st.mode === 'draw' ? 'Готово' : g.edges.length ? 'Продолжить стены' : 'Рисовать';
     btnDraw.disabled = !onFloor();
-    back.querySelector('[data-a="undo"]').disabled = !(onFloor() && g.edges.length);
+    back.querySelector('[data-a="undo"]').disabled = !undoSteps.length;
+    back.querySelector('[data-a="redo"]').disabled = !redoSteps.length;
+    back.querySelector('[data-a="removeEdge"]').disabled = !(onFloor() && g.edges.length);
     back.querySelector('[data-a="flip"]').disabled = !g.edges.length || isGraphClosed(L('floor').graph);
     renderHint();
     renderSide();
@@ -905,6 +947,7 @@ export function openPlanEditorGraph({
   const side = back.querySelector('.pe-side');
   side.addEventListener('change', (e) => {
     const t = e.target;
+    const before = snapshot();
     if (t.dataset.e != null) {
       const edge = g.edges.find((x) => x.id === t.dataset.e);
       if (!edge) return;
@@ -922,24 +965,19 @@ export function openPlanEditorGraph({
           else applyHeading(edge, val);
         }
       }
-      sideSig = '';
-      render();
     } else if (t.dataset.lv != null) {
       const l = L(t.dataset.lv);
       if (!l) return;
       if (t.dataset.f === 'name') l.name = t.value.trim() || l.name;
       else if (l.id !== 'floor') l.h = Math.max(1, Math.round(+t.value || 0));
-      sideSig = '';
-      render();
     } else if (t === R('thick')) {
       st.thick = Math.max(10, Math.round(+t.value || 100));
-      sideSig = '';
-      render();
     } else if (t === R('lenMode')) {
       st.lenMode = t.value;
-      sideSig = '';
-      render();
-    }
+    } else return;
+    record(before);
+    sideSig = '';
+    render();
   });
   // После ухода с поля — можно обновить таблицу актуальными значениями
   side.addEventListener('focusout', (e) => {
@@ -954,6 +992,7 @@ export function openPlanEditorGraph({
   side.addEventListener('click', (e) => {
     const del = e.target.closest('[data-del-lv]');
     if (del) {
+      const before = snapshot();
       const was = st.lv === del.dataset.delLv;
       st.levels = st.levels.filter((l) => l.id !== del.dataset.delLv);
       if (was || !L(st.lv)) {
@@ -965,6 +1004,7 @@ export function openPlanEditorGraph({
         st.refEdge = null;
         st.mode = g.edges.length || g.vertices.length ? 'edit' : 'start';
       }
+      record(before);
       sideSig = '';
       render();
       return;
@@ -1049,12 +1089,14 @@ export function openPlanEditorGraph({
     // Старт: клик ставит первую точку сразу (как ожидает пользователь)
     if (e.button === 0 && st.mode === 'start') {
       if (!onFloor()) return hint('Рисовать можно только на уровне «Пол»');
+      const before = snapshot();
       g = emptyGraph(r10(st.cur.x), r10(st.cur.z));
       L('floor').graph = g;
       st.mode = 'draw';
       st.activeVertex = g.vertices[0].id;
       st.refEdge = null;
       st.typed = { len: null, ang: null };
+      record(before);
       sideSig = '';
       render();
       return;
@@ -1076,7 +1118,7 @@ export function openPlanEditorGraph({
       st.lastClick = hit ? { key: hit.key, t: now, x: e.clientX, y: e.clientY } : null;
       const arc = e.target.closest?.('.pe-arc');
       if (arc) {
-        st.press = { arc: arc.dataset.v, sx: e.clientX, sy: e.clientY, moved: false };
+        st.press = { arc: arc.dataset.v, sx: e.clientX, sy: e.clientY, moved: false, historyBefore: snapshot() };
         return;
       }
     }
@@ -1095,6 +1137,7 @@ export function openPlanEditorGraph({
         sx: e.clientX,
         sy: e.clientY,
         moved: false,
+        historyBefore: snapshot(),
       };
       return;
     }
@@ -1141,6 +1184,7 @@ export function openPlanEditorGraph({
     }
 
     if (pr?.arc) {
+      record(pr.historyBefore);
       sideSig = '';
       render();
       return;
@@ -1149,6 +1193,7 @@ export function openPlanEditorGraph({
     if (pr?.vtx && pr.moved) {
       // Длина рёбер могла измениться — обновить; топологию других уровней не трогаем
       g.edges.forEach((edge) => { edge.len = edgeLength(g, edge); });
+      record(pr.historyBefore);
       sideSig = '';
       render();
       return;
@@ -1160,6 +1205,12 @@ export function openPlanEditorGraph({
       sideSig = '';
       render();
     }
+  });
+
+  svg.addEventListener('pointercancel', () => {
+    const pr = st.press;
+    st.press = null;
+    if (pr?.moved && pr.historyBefore) restore(pr.historyBefore);
   });
 
   svg.addEventListener('mousedown', (e) => {
@@ -1324,12 +1375,16 @@ export function openPlanEditorGraph({
       sideSig = '';
       render();
     },
-    undo: undoEdge,
+    undo: () => stepHistory(undoSteps, redoSteps, 'before'),
+    redo: () => stepHistory(redoSteps, undoSteps, 'after'),
+    removeEdge: removeLastEdge,
     flip: () => {
       if (isGraphClosed(L('floor').graph)) return hint('У замкнутого контура комната всегда внутри');
+      const before = snapshot();
       st.flip *= -1;
       const ids = order().ids || [];
       if (st.mode === 'edit' && ids.length >= 2) st.dirRef = { a: ids[ids.length - 1], b: ids[ids.length - 2] };
+      record(before);
       sideSig = '';
       render();
     },
@@ -1337,6 +1392,7 @@ export function openPlanEditorGraph({
       if (!onFloor()) return hint('Очистка — на уровне «Пол»');
       const any = st.levels.some((l) => l.graph?.edges?.length);
       if (any && !confirm('Удалить все стены на всех уровнях и начать с новой точки?')) return;
+      const before = snapshot();
       st.levels.forEach((l) => { l.graph = { vertices: [], edges: [] }; });
       g = L('floor').graph;
       st.lv = 'floor';
@@ -1345,11 +1401,13 @@ export function openPlanEditorGraph({
       st.refEdge = null;
       st.sel = null;
       st.flip = 1;
+      record(before);
       fit();
       sideSig = '';
       render();
     },
     addLevel: () => {
+      const before = snapshot();
       const id = st.levels.some((l) => l.id === 'ref') ? 'lv' + Date.now().toString(36) : 'ref';
       const name = id === 'ref' ? 'Столешница' : `Уровень ${st.levels.length - 1}`;
       const h = id === 'ref' ? 900 : 1500;
@@ -1357,6 +1415,7 @@ export function openPlanEditorGraph({
       const floor = L('floor');
       const graph = floor?.graph?.edges?.length ? cloneGraph(floor.graph) : { vertices: [], edges: [] };
       st.levels.push({ id, name, h, graph });
+      record(before);
       sideSig = '';
       render();
     },
@@ -1374,12 +1433,20 @@ export function openPlanEditorGraph({
     st.alt = e.altKey;
     if (inInput) return;
     e.stopPropagation();
+    if ((e.ctrlKey || e.metaKey) && !e.altKey) {
+      if (e.code === 'KeyZ' || e.code === 'KeyY') {
+        e.preventDefault();
+        if (e.code === 'KeyY' || e.shiftKey) actions.redo();
+        else actions.undo();
+      }
+      return;
+    }
     if (popOpen()) {
       if (e.key === 'Escape') { e.preventDefault(); closePop(); }
       return;
     }
     if (e.key === 'Escape') { e.preventDefault(); if (st.mode === 'draw') finishDraw(); return; }
-    if (e.key === 'Backspace' || e.key === 'Delete') { e.preventDefault(); undoEdge(); return; }
+    if (e.key === 'Backspace' || e.key === 'Delete') { e.preventDefault(); removeLastEdge(); return; }
     if (e.key === 'Enter' && st.mode === 'draw') { e.preventDefault(); commitWall(); return; }
     if (st.mode === 'draw' && st.activeVertex && /^[0-9]$/.test(e.key)) {
       liveLen.focus();

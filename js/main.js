@@ -1,9 +1,10 @@
 import { EDGES, matsByKind } from './catalog.js?v=20261028m';
 import {
-  MODULE_TYPES, BUTT_SIDES, createModule, newProject, buildProject, snapPos, nextFreeX,
+  MODULE_TYPES, BUTT_SIDES, createModule, newId, newProject, buildProject, snapPos, nextFreeX,
   moduleTitle, panelSize, resolveDoors, migrateProject, toggleFront, setAllFronts,
-  createLibModule, isLib, moduleRow, listDockSockets, applyDock, nearestDockSide,
-} from './model.js?v=20261125m';
+  createLibModule, isLib, moduleRow, listDockSockets, applyDock, nearestDockSide, moduleLocalSize, DEFAULT_MATS,
+  localToWorld, th, DEFAULT_EDGE_WIDTH, moduleWallClearance, isOutlineModule,
+} from './model.js?v=20261204h';
 import { loadSamoletIndex, samoletIndex, libGeomTried, libGeom, libPreview, ensureLibGeoms, loadLibGeom, libSpec, findLib } from './samolet.js?v=20261029j';
 import { ExplodeView } from './explode.js?v=20261028m';
 import { WALL_BY_ID, placeOnWall } from './walls.js?v=20261110a';
@@ -13,12 +14,12 @@ import {
   rectPlan, wallSurvey, setWallLengthAt, roomWallSegments, wallLabel,
   planByLayer, planLayerLabel, insertVertexOnEdge, resetPlanLayerToRect,
   newFeature, featureTitle,
-  levelsWithPlans, wallEdgeCount, isOpenRoom, setWallLengthAtLevel, applyDrawnRoom,
-} from './roomGeom.js?v=20261127n';
+  levelsWithPlans, wallEdgeCount, isOpenRoom, setWallLengthAtLevel, setRoomHeight, applyDrawnRoom,
+} from './roomGeom.js?v=20261207b';
 import { chainFromPoints, wallPose } from './roomPlan.js?v=20261127n';
-import { openPlanEditorGraph } from './planEditorGraph.js?v=20261127s';
+import { openPlanEditorGraph } from './planEditorGraph.js?v=20261204e';
 const roomWallLabel = (i) => wallLabel(project.room, i);
-import { validateFit } from './roomFit.js?v=20261110a';
+import { validateFit } from './roomFit.js?v=20261204h';
 import {
   showRoomPrompt, renderWallPropsHtml, CONSTRUCTION_CATALOG, CTOR_ICONS, renderPlanSvg,
 } from './roomEdit.js?v=20261124d';
@@ -33,10 +34,12 @@ import {
   FIXTURE_CATALOG, FIXTURE_ICONS, createFixture, fixtureTitle, fixtureDims,
   fixturesByCategory, communicationsCatalog, socketBlockCount, socketBlockWidth,
   isWallPlateKind, resolveFixtureType,
-} from './fixtures.js?v=20261127k';
-import { Viewer } from './viewer.js?v=20261127t';
-import { projectFromEkkd } from './ekkd.js?v=20261124as';
-import { snapFixture, resolveFixtures, resolveFixture, adaptModule } from './placement.js?v=20261127k';
+} from './fixtures.js?v=20261204b';
+import { Viewer } from './viewer.js?v=20261204h';
+import { projectFromEkkd } from './ekkd.js?v=20261204h';
+import { setupTechEditor } from './techEditor.js?v=20261207c';
+import { toBazisSceneScript } from './bazisScene.js?v=20261204h';
+import { snapFixture, resolveFixtures, resolveFixture, adaptModule, wallMountAt, wallMountedFixturePose } from './placement.js?v=20261204d';
 import {
   loadUserCatalog, userCatalogItems, userCatalogAll, addUserB3dFiles,
   archiveCatalogEntry, deleteUserEntry, isCatalogArchived, catalogArchivedCount,
@@ -50,19 +53,22 @@ import {
   readObjSources, exportUserObjectsBlob, importUserObjectsFile,
 } from './userObjects.js?v=20261127k';
 import { openUserObjectDialog, pickFiles } from './userObjectsUi.js?v=20261127k';
-import { gatePage } from './authGate.js?v=20261127h';
-import { currentUser } from './auth.js?v=20261127h';
+import { gatePage } from './authGate.js?v=20261207c';
+import { currentUser } from './auth.js?v=20261207c';
 import {
   loadSiteSettings, applySiteSettingsToDom, applySiteSettingsToProject, getSiteSettings,
 } from './siteSettings.js?v=20261127h';
 
 const $ = (s) => document.querySelector(s);
 const STORE = 'furniture-constructor-project';
+const techId = new URLSearchParams(location.search).get('order');
+let onTechChange;
 
-let project = migrateProject(load() || demoProject());
+let project = migrateProject(techId ? newProject() : load() || demoProject());
 let sel = { moduleId: null, panelKey: null, fixtureId: null, obstacleId: null, openingId: null };
 let build = null;
 let placeEntry = null;
+let fixtureCopy = null;
 let _selPaintTimer = 0;
 const undo = [];
 const redo = [];
@@ -83,13 +89,6 @@ const viewer = new Viewer($('#viewport'), {
       openingId: kind === 'opening' ? id : null,
     };
     softSelect();
-  },
-  onMoveObstacle: (id, x, z) => {
-    commit();
-    const ob = (project.room.obstacles || []).find((q) => q.id === id);
-    if (ob) { ob.x = x; ob.z = z; }
-    sel = { ...emptySel(), obstacleId: id };
-    refresh();
   },
   onMoveOpening: (id, offset, sill) => {
     commit();
@@ -191,10 +190,17 @@ const viewer = new Viewer($('#viewport'), {
     $('#btnDock')?.classList.toggle('active', !!viewer.dockMode);
   },
   onDragging: (id, x, z) => {
-    const elx = $('#f_x'), elz = $('#f_z');
+    const elx = $('#f_x') || $('#outline_x'), elz = $('#f_z') || $('#outline_z');
     if (elx) elx.value = x;
     if (elz) elz.value = z;
   },
+  onDraggingCountertop: (patch) => {
+    for (const [field, value] of Object.entries(patch)) {
+      const input = $(`#top_${field}`);
+      if (input) input.value = Math.round(value * 10) / 10;
+    }
+  },
+  onPatchCountertop: (id, patch) => patchCountertop(id, patch),
   onMove: (id, x, z) => {
     commit();
     const m = mod(id);
@@ -221,9 +227,27 @@ const viewer = new Viewer($('#viewport'), {
     if (!edit) return;
     const v = Math.max(0, Math.round(+value));
     if (!Number.isFinite(v)) return;
-    commit();
     const room = project.room;
 
+    if (edit.kind === 'moduleWallGap') {
+      const m = mod(edit.moduleId);
+      if (!m) return;
+      const gap = moduleWallClearance(room, m, edit.edgeIndex);
+      if (!gap) return;
+      const free = Math.max(0, gap.length - (gap.end - gap.left));
+      const next = Math.min(free, v);
+      const target = edit.side === 'left' ? next : free - next;
+      const delta = target - gap.left;
+      if (Math.abs(delta) >= 0.001) {
+        commit();
+        m.x = Math.round((+m.x + gap.tx * delta) * 1000) / 1000;
+        m.z = Math.round((+m.z + gap.tz * delta) * 1000) / 1000;
+      }
+      refresh();
+      return;
+    }
+
+    commit();
     if (edit.kind === 'wallLen') {
       const len = Math.max(50, v);
       if (edit.levelId) setWallLengthAtLevel(room, edit.edgeIndex, edit.levelId, len);
@@ -233,11 +257,7 @@ const viewer = new Viewer($('#viewport'), {
     }
 
     if (edit.kind === 'roomHeight') {
-      const H = Math.max(2000, v);
-      room.height = H;
-      ensureAdvancedFields(room);
-      const ceil = (room.levels || []).find((l) => l.id === 'ceil');
-      if (ceil) ceil.h = H;
+      setRoomHeight(room, Math.max(2000, v));
       refresh();
       return;
     }
@@ -315,14 +335,16 @@ const viewer = new Viewer($('#viewport'), {
     }
   },
   onPlace: (x, z, wall, y, rot, edgeIndex) => placeModuleAt(x, z, wall, y, rot, edgeIndex),
+  previewModule: (x, z, wall, y, rot, edgeIndex) => {
+    if (!placeEntry) return null;
+    const { pos, params } = modulePlacement(x, z, wall, y, rot, edgeIndex);
+    const mat = { ...DEFAULT_MATS, ...placeEntry.mat };
+    return { ...pos, ...moduleLocalSize({ type: placeEntry.type, p: params, mat }) };
+  },
   onPlaceFixture: (hit, rot) => placeFixtureAt(hit, rot),
   previewFixture: (type, hit, rot) => {
-    const extra = type === 'userobj' ? userObjFixtureFields(placeUserObjEntry) : {};
-    return {
-      id: '__ghost', type,
-      ...snapFixture(project, type, hit.point, { ...hit, rot, ...userObjHit(type) }),
-      ...extra,
-    };
+    const pose = snapFixture(project, type, hit.point, { ...hit, rot }, fixtureCopy, build);
+    return pose && resolveFixture(project, { ...fixtureCopy, id: '__ghost', type, ...pose }, build);
   },
   onToggleFront: (id, key) => {
     commit();
@@ -337,8 +359,9 @@ const viewer = new Viewer($('#viewport'), {
   },
   onRotate: (id, d) => { commit(); const m = mod(id); if (m) m.rot = ((+m.rot || 0) + d) % 360; refresh(); },
   onRotateFixture: (id, d) => {
-    commit();
     const f = project.fixtures.find((q) => q.id === id);
+    if (!f || f.wallMount) return;
+    commit();
     if (f?.moduleId) f.lrot = ((+f.lrot || 0) + d) % 360;
     else if (f) f.rot = ((+f.rot || 0) + d) % 360;
     refresh();
@@ -347,6 +370,16 @@ const viewer = new Viewer($('#viewport'), {
     const f = project.fixtures.find((q) => q.id === id);
     if (!f || !patch) return;
     commit();
+    if (f.wallMount) {
+      if (patch.elev != null) f.elev = +patch.elev;
+      if (patch.x != null || patch.z != null) {
+        const edgeIndex = project.room.wallIds.indexOf(f.wallMount.wallId);
+        const mount = wallMountAt(project.room, edgeIndex, { x: patch.x ?? f.x, z: patch.z ?? f.z });
+        if (mount) f.wallMount = mount;
+      }
+      refresh();
+      return;
+    }
     if (patch.x != null) f.x = +patch.x;
     if (patch.z != null) f.z = +patch.z;
     if (patch.elev != null) f.elev = +patch.elev;
@@ -383,7 +416,7 @@ const viewer = new Viewer($('#viewport'), {
     if (patch.rz != null) f.rz = +patch.rz;
     refresh();
   },
-  onCancelPlace: () => { placeEntry = null; viewer.setMode('select'); updateModeBadge(); },
+  onCancelPlace: () => { placeEntry = null; fixtureCopy = null; viewer.setMode('select'); updateModeBadge(); },
 });
 window.__viewer = viewer;
 
@@ -412,7 +445,10 @@ function demoProject() {
 }
 
 function load() { try { return JSON.parse(localStorage.getItem(STORE)); } catch { return null; } }
-function save() { localStorage.setItem(STORE, JSON.stringify(project)); }
+function save() {
+  if (techId) onTechChange?.();
+  else localStorage.setItem(STORE, JSON.stringify(project));
+}
 /** Снимок сцены перед изменением. Любое действие на сцене через commit() попадает в Ctrl+Z / Ctrl+Y. */
 function commit() {
   undo.push(JSON.stringify(project));
@@ -423,6 +459,7 @@ function restoreSnapshot(s) {
   project = migrateProject(JSON.parse(s));
   sel = emptySel();
   placeEntry = null;
+  fixtureCopy = null;
   placeCtorEntry = null;
   viewer.setMode?.('select');
   refresh();
@@ -455,22 +492,24 @@ function updateModeBadge() {
   const el = $('#modeBadge');
   if (viewer.mode === 'place') el.textContent = `Постановка: ${placeEntry?.name || ''} · R поворот`;
   else if (viewer.mode === 'placeFixture') {
-    const title = viewer.placeFixture === 'userobj'
-      ? (placeUserObjEntry?.title || 'Мой объект')
-      : (FIXTURE_CATALOG[viewer.placeFixture]?.title || '');
+    const title = FIXTURE_CATALOG[viewer.placeFixture]?.title || '';
     el.textContent = `Объект: ${title} · R поворот`;
+  } else if (viewer.mode === 'placeSurface') {
+    const data = viewer.surfacePlacement;
+    const tip = !data.newObject ? '' : data.surface === 'wall' ? ' · Клик по стене'
+      : data.kind === 'countertop' ? '' : ' · Alt — стыковка к стене';
+    el.textContent = data.title + tip;
   } else if (viewer.mode === 'placeCtor') {
     const c = placeCtorEntry || viewer.placeCtor;
     el.textContent = 'Конструкция: ' + (c?.title || '') + ' · Esc';
   } else el.textContent = '';
 }
 
-function placeModuleAt(x, z, wall, y, rot, edgeIndex = null) {
-  if (!placeEntry) return;
-  commit();
-  const params = { ...placeEntry.p };
+function modulePlacement(x, z, wall, y, rot, edgeIndex) {
+  const params = { ...MODULE_TYPES[placeEntry.type]?.p, ...placeEntry.p };
   let r = rot ?? 0;
-  let px = x - params.width / 2, pz = z;
+  const center = localToWorld({ x, z, rot: r }, params.width / 2, 0, 0);
+  let px = x - (center.x - x), pz = z - (center.z - z);
   const seg = edgeIndex != null ? roomWallSegments(project.room).find((s) => s.edgeIndex === +edgeIndex) : null;
   if (seg) {
     const p = wallPose(seg, x, z, +params.width);
@@ -480,13 +519,22 @@ function placeModuleAt(x, z, wall, y, rot, edgeIndex = null) {
   else if (wall === 'left') { r = 90; px = x; pz = z - params.width / 2; }
   else if (wall === 'right') { r = 270; px = x - (+params.depth); pz = z - params.width / 2; }
   const row = placeEntry.type === 'lib' ? params.row : MODULE_TYPES[placeEntry.type]?.row;
-  if (row === 'wall' && wall) {
+  if (row === 'wall' && wall && !placeEntry.copy) {
     params.elev = Math.max(0, Math.round(y - params.height / 2));
   }
   const pos = { x: Math.round(px), z: Math.round(pz), rot: r };
-  const m = placeEntry.type === 'lib'
-    ? createLibModule(placeEntry.entry, { ...pos, elev: params.elev })
-    : createModule(placeEntry.type, px, params, placeEntry.mat || {}, pos);
+  return { pos, params };
+}
+
+function placeModuleAt(x, z, wall, y, rot, edgeIndex = null) {
+  if (!placeEntry) return;
+  const { pos, params } = modulePlacement(x, z, wall, y, rot, edgeIndex);
+  commit();
+  const m = placeEntry.copy
+    ? { ...placeEntry.copy, ...pos, id: newId(), p: params }
+    : placeEntry.type === 'lib'
+      ? createLibModule(placeEntry.entry, { ...pos, elev: params.elev })
+      : createModule(placeEntry.type, pos.x, params, placeEntry.mat || {}, pos);
   project.modules.push(m);
   sel = { moduleId: m.id, panelKey: null, fixtureId: null };
   viewer.setMode('select');
@@ -500,8 +548,8 @@ function placeFixtureAt(hit, rot) {
   const type = viewer.placeFixture;
   if (!type) return;
   const def = FIXTURE_CATALOG[type];
-  if (type === 'userobj' && !placeUserObjEntry) return;
-  const s = snapFixture(project, type, hit.point, { ...hit, rot, ...userObjHit(type) });
+  const s = snapFixture(project, type, hit.point, { ...hit, rot }, fixtureCopy, build);
+  if (!s) { log('Выберите стену, на которой помещается объект', 'warn'); return; }
   const needsModule = def.kind === 'sink' || def.kind === 'mixer' || ['hob_60', 'oven_60', 'dishwasher_60'].includes(type);
   if (needsModule && !s.moduleId) {
     log(`${def.title}: наведите курсор на подходящий модуль (нижний${type === 'oven_60' || type === 'dishwasher_60' ? ' или пенал' : ''})`, 'err');
@@ -509,8 +557,9 @@ function placeFixtureAt(hit, rot) {
   }
   commit();
   const { module: target, ...fields } = s;
-  const f = { ...createFixture(type), ...fields };
-  if (type === 'userobj') Object.assign(f, userObjFixtureFields(placeUserObjEntry));
+  const created = createFixture(type);
+  const f = { ...created, ...fixtureCopy, ...fields, id: created.id };
+  if (!fields.wallMount) delete f.wallMount;
   project.fixtures.push(f);
   if (target) {
     const note = adaptModule(type, target);
@@ -520,8 +569,8 @@ function placeFixtureAt(hit, rot) {
     log(`Поставлен объект: ${fixtureTitle(f)}`, 'ok');
   }
   sel = { moduleId: null, panelKey: null, fixtureId: f.id };
-  placeUserObjEntry = null;
   viewer.setMode('select');
+  fixtureCopy = null;
   updateModeBadge();
   refresh();
   try { renderUserObjectsLib(); } catch (_) {}
@@ -541,12 +590,6 @@ function userObjFixtureFields(e) {
     color: '',
     keepRatio: true,
   };
-}
-
-/** Подсказки для snapFixture: посадка и габарит своего объекта. */
-function userObjHit(type) {
-  if (type !== 'userobj' || !placeUserObjEntry) return {};
-  return { objPlace: placeUserObjEntry.place, objH: placeUserObjEntry.h, objD: placeUserObjEntry.d };
 }
 
 let geomLoading = false;
@@ -573,7 +616,7 @@ function softSelect() {
   clearTimeout(_selPaintTimer);
   _selPaintTimer = setTimeout(() => {
     if (!build) return;
-    viewer.render(build, sel, resolveFixtures(project));
+    viewer.render(build, sel, resolveFixtures(project, build));
     viewer._refreshHighlights?.();
     viewer.syncOpenTargets(build);
     renderIssues();
@@ -605,10 +648,22 @@ function refresh() {
     geomLoading = true;
     ensureLibGeoms(project.modules).finally(() => { geomLoading = false; refresh(); });
   }
+  for (const f of project.fixtures) {
+    if (!f.wallMount) continue;
+    const pose = wallMountedFixturePose(project.room, f);
+    if (pose) Object.assign(f, pose);
+    else if (!project.room.wallIds.includes(f.wallMount.wallId)) {
+      delete f.wallMount;
+      f.edgeIndex = null;
+      f.nx = null;
+      f.nz = null;
+      log(`Стена удалена. «${fixtureTitle(f)}» оставлен на прежнем месте.`, 'warn');
+    }
+  }
   build = buildProject(project);
   viewer.setRoom(project.room);
   viewer.applyLighting(project.lighting);
-  viewer.render(build, sel, resolveFixtures(project));
+  viewer.render(build, sel, resolveFixtures(project, build));
   viewer.setFixturesVisible(project.showFixtures !== false);
   $('#roomShow').value = project.room.show || 'auto';
   $('#fixShow').checked = project.showFixtures !== false;
@@ -676,7 +731,7 @@ function renderLibrary() {
       b.title = 'Клик — поставить по плоскости';
       b.onclick = () => {
         placeEntry = e;
-        viewer.setMode('place', e);
+        viewer.setMode('place');
         updateModeBadge();
         log(`Режим постановки: ${e.name}. Кликните по полу или стене.`, 'ok');
       };
@@ -694,26 +749,22 @@ function renderLibrary() {
   }
 }
 
-function startPlaceFixture(e) {
-  placeUserObjEntry = null;
+function startPlaceFixture(e, copy = null) {
+  fixtureCopy = copy;
   viewer.setMode('placeFixture', e.id);
+  if (copy) viewer.placeRot = +copy.rot || 0;
   updateModeBadge();
   try { renderCommLib(); } catch (_) {}
   try { renderUserObjectsLib(); } catch (_) {}
   const intoModule = e.kind === 'sink' || e.kind === 'mixer'
     || ['hob_60', 'oven_60', 'dishwasher_60', 'microwave', 'hood_60'].includes(e.id);
   const onWall = e.kind === 'socket' || e.kind === 'vent' || e.place === 'wall';
-  log(`Постановка: ${e.title}. ${intoModule ? 'Наведите на модуль — встанет по его центру (зелёный призрак).' : onWall ? 'Кликните по стене.' : 'Кликните по полу/стене.'}`, 'ok');
+  log(`Постановка: ${e.title}. ${intoModule ? 'Наведите на модуль — встанет по его центру (зелёный призрак).' : onWall ? 'Кликните по стене.' : e.kind === 'pipe' ? 'Кликните по полу.' : 'Кликните по полу/стене.'}`, 'ok');
 }
 
 function startPlaceUserObject(entry) {
   if (!entry) return;
-  placeUserObjEntry = entry;
-  viewer.setMode('placeFixture', 'userobj');
-  updateModeBadge();
-  try { renderCommLib(); } catch (_) {}
-  try { renderUserObjectsLib(); } catch (_) {}
-  log(`Постановка «${entry.title}»: ${entry.place === 'wall' ? 'клик по стене' : 'клик по полу, столешнице или у стены'}. R — поворот, Esc — отмена.`, 'ok');
+  startObjPlacement({ type: 'userobj', ...userObjFixtureFields(entry) }, true);
 }
 
 let showArchivedUserObjects = false;
@@ -728,7 +779,7 @@ function renderUserObjectsLib() {
     archBtn.textContent = showArchivedUserObjects ? '← К каталогу' : `Архив (${archN})`;
     archBtn.disabled = !showArchivedUserObjects && !archN;
   }
-  const active = viewer.mode === 'placeFixture' && viewer.placeFixture === 'userobj' ? placeUserObjEntry?.id : null;
+  const active = viewer.surfacePlacement?.source.objId;
   if (!items.length) {
     el.innerHTML = `<p class="muted" style="grid-column:1/-1">${showArchivedUserObjects ? 'Архив пуст.' : 'Каталог пуст — нажмите «Загрузить OBJ…».'}</p>`;
     return;
@@ -776,7 +827,7 @@ async function userObjectAction(act, id) {
   try {
     if (act === 'archive') {
       await setUserObjectArchived(id, true);
-      if (placeUserObjEntry?.id === id) { placeUserObjEntry = null; viewer.setMode('select'); updateModeBadge(); }
+      if (viewer.surfacePlacement?.source.objId === id) { viewer.setMode('select'); updateModeBadge(); }
       log(`«${it.title}» — в архиве. На сцене остаётся; вернуть — кнопка «Архив».`, 'ok');
     } else if (act === 'restore') {
       await setUserObjectArchived(id, false);
@@ -810,7 +861,7 @@ async function userObjectAction(act, id) {
         project.fixtures = project.fixtures.filter((f) => !uses.includes(f));
         if (sel.fixtureId && uses.some((f) => f.id === sel.fixtureId)) sel.fixtureId = null;
       }
-      if (placeUserObjEntry?.id === id) { placeUserObjEntry = null; viewer.setMode('select'); updateModeBadge(); }
+      if (viewer.surfacePlacement?.source.objId === id) { viewer.setMode('select'); updateModeBadge(); }
       log(`«${it.title}» удалён из каталога`, 'ok');
     }
   } catch (err) {
@@ -1004,7 +1055,7 @@ function startLibPlace(e) {
   loadLibGeom(e.n);
   const m = createLibModule(e);
   placeEntry = { type: 'lib', name: e.art, entry: e, p: m.p };
-  viewer.setMode('place', placeEntry);
+  viewer.setMode('place');
   updateModeBadge();
   document.querySelectorAll('.sam-card').forEach((c) => c.classList.toggle('active', +c.querySelector('.pv').dataset.n === e.n));
   log(`Постановка: ${e.art}. Кликните по полу или стене.`, 'ok');
@@ -1168,9 +1219,10 @@ function syncWallLabelsForm() {
   const dims = project.room.showWallDims !== false;
   const heightDim = project.room.showHeightDim !== false;
   const edges = project.room.showRoomEdges === true;
-  const edgeW = Math.max(1, Math.min(16, +project.room.edgeWidth || 4.5));
+  const edgeW = Math.max(1, Math.min(16, +project.room.edgeWidth || DEFAULT_EDGE_WIDTH));
   const lens = project.room.showWallLens || { floor: true, mid: true, ceil: true };
   const modDims = project.room.showModuleDims || { w: true, d: true, h: true };
+  $('#showModuleNumbers').checked = project.room.showModuleNumbers !== false;
   if ($('#wallLettersShow')) $('#wallLettersShow').checked = letters;
   if ($('#wallDimsShow')) $('#wallDimsShow').checked = dims;
   if ($('#showHeightDim')) $('#showHeightDim').checked = heightDim;
@@ -1182,7 +1234,7 @@ function syncWallLabelsForm() {
   if ($('#modDimH')) $('#modDimH').checked = modDims.h !== false;
   if ($('#showRoomEdges')) $('#showRoomEdges').checked = edges;
   if ($('#edgeWidth')) $('#edgeWidth').value = String(edgeW);
-  if ($('#edgeWidthVal')) $('#edgeWidthVal').textContent = String(edgeW);
+  if ($('#edgeWidthVal')) $('#edgeWidthVal').textContent = edgeW.toLocaleString('ru-RU');
   const levels = $('#wallLenLevels');
   if (levels) levels.style.opacity = dims ? '1' : '0.45';
   ['wallLenFloor', 'wallLenMid', 'wallLenCeil'].forEach((id) => {
@@ -1243,10 +1295,15 @@ $('#showHeightDim')?.addEventListener('change', (e) => {
 $('#modDimW')?.addEventListener('change', syncModuleDimsFromForm);
 $('#modDimD')?.addEventListener('change', syncModuleDimsFromForm);
 $('#modDimH')?.addEventListener('change', syncModuleDimsFromForm);
+$('#showModuleNumbers').addEventListener('change', (e) => {
+  project.room.showModuleNumbers = e.target.checked;
+  viewer.setModuleNumbersVisible(e.target.checked);
+  save();
+});
 $('#edgeWidth')?.addEventListener('input', (e) => {
-  const v = Math.max(1, Math.min(16, +e.target.value || 4.5));
+  const v = Math.max(1, Math.min(16, +e.target.value || DEFAULT_EDGE_WIDTH));
   project.room.edgeWidth = v;
-  if ($('#edgeWidthVal')) $('#edgeWidthVal').textContent = String(v);
+  if ($('#edgeWidthVal')) $('#edgeWidthVal').textContent = v.toLocaleString('ru-RU');
   viewer.setRoomEdgeWidth(v);
 });
 $('#edgeWidth')?.addEventListener('change', () => save());
@@ -1333,7 +1390,7 @@ document.addEventListener('click', (e) => {
 function dockModule(id, socket) {
   const m = mod(id);
   if (!m || !socket) return;
-  const pose = applyDock(project, id, socket) || socket.pose;
+  const pose = applyDock(project, id, socket);
   if (!pose) { log('Не удалось пристыковать', 'err'); return; }
   commit();
   m.x = pose.x;
@@ -1537,8 +1594,9 @@ function renderCtorProps(el) {
         ${numField('ctor_y1', 'До (Y)', ob.y1, 10)}
         <label>Цвет<input type="color" id="ctor_color" value="${colorToHex(ob.color, '#b0a090')}"></label>
       </div>
-      <p class="muted">Перетаскивание на сцене · R — поворот 90° · Delete — удалить</p>
+      <p class="muted">При перетаскивании удерживайте Alt для стыковки к стене. R — поворот на 90°.</p>
       <div class="btnrow" style="margin-top:8px">
+        <button id="ctor_dock">Пристыковать к…</button>
         <button id="ctor_rot90">Повернуть 90°</button>
         <button id="ctor_del" class="danger">Удалить</button>
       </div>`;
@@ -1552,6 +1610,7 @@ function renderCtorProps(el) {
     bind('ctor_y1', (f) => { ob.y1 = Math.max(ob.y0 + 10, +f.value); });
     const col = $('#ctor_color');
     if (col) col.oninput = () => { commit(); ob.color = hexToInt(col.value); viewer.setRoom(project.room); viewer._refreshHighlights?.(); save(); };
+    $('#ctor_dock').onclick = () => startObstaclePlacement(ob, false);
     $('#ctor_rot90').onclick = () => { commit(); ob.rot = ((+ob.rot || 0) + 90) % 360; refresh(); };
     $('#ctor_del').onclick = () => {
       commit();
@@ -1600,13 +1659,18 @@ function renderProps() {
     if (renderCtorProps(el)) return;
   }
   if (sel.fixtureId) return renderFixtureProps(el, fix(sel.fixtureId));
+  const top = countertopById(sel.moduleId);
+  if (top) return renderCountertopProps(el, top);
   const m = sel.moduleId && mod(sel.moduleId);
   if (!m) {
     const obs = project.room.obstacles || [];
     const ops = project.room.openings || [];
     el.innerHTML = `<h3>Проект</h3><p class="muted">Выберите модуль, объект или конструкцию. Двойной клик по фасаду — открыть/закрыть.</p>` +
       `<h4>Модули</h4>` +
-      project.modules.map((q, i) => `<div><a href="#" data-sel="${q.id}">${i + 1}. ${moduleTitle(q)}</a> <span class="muted">(${q.x},${q.z}) ${q.rot || 0}°</span></div>`).join('') +
+      project.modules.map((q, i) => `<div><a href="#" data-sel="${escHtml(q.id)}">${i + 1}. ${escHtml(moduleTitle(q))}</a> <span class="muted">(${q.x},${q.z}) ${q.rot || 0}°</span></div>`).join('') +
+      `<h4>Столешницы</h4>` +
+      ((build?.items || []).filter((it) => it.countertop).map(({ countertop: t, title }) =>
+        `<div><a href="#" data-sel="${t.id}">${escHtml(title)}</a> <span class="muted">${t.width}×${t.depth}</span></div>`).join('') || '<p class="muted">нет</p>') +
       `<h4>Объекты</h4>` +
       (project.fixtures.length ? project.fixtures.map((f) => `<div><a href="#" data-fix="${f.id}">${fixtureTitle(f)}</a></div>`).join('') : '<p class="muted">нет</p>') +
       `<h4>Конструкции</h4>` +
@@ -1621,6 +1685,7 @@ function renderProps() {
     return;
   }
   const it = build.items.find((i) => i.module?.id === m.id);
+  if (isOutlineModule(m)) return renderOutlineProps(el, m);
   const p = it?.panels.find((q) => q.key === sel.panelKey);
   if (p) return p.orient === 'B' ? renderLibPanelProps(el, m, it, p) : renderPanelProps(el, m, it, p);
   if (isLib(m)) return renderLibProps(el, m, it);
@@ -1683,6 +1748,93 @@ function renderProps() {
   $('#b_apply_all').onclick = () => { commit(); project.modules.forEach((q) => q.mat = { ...m.mat }); log('Материалы применены ко всем', 'ok'); refresh(); };
 }
 
+function renderOutlineProps(el, m) {
+  const index = project.modules.indexOf(m) + 1;
+  el.innerHTML = `
+    <h3>Модуль ${index} · ${MODULE_TYPES[m.type].title}</h3>
+    <label>Наименование<input id="outline_name" type="text" value="${escHtml(m.name || '')}"></label>
+    <div class="props-grid">
+      ${numField('outline_x', 'X', m.x, 10)}
+      ${numField('outline_z', 'Z', m.z, 10)}
+      ${numField('outline_rot', 'Поворот °', m.rot, 1)}
+      ${numField('outline_width', 'Ширина', m.p.width, 1)}
+      ${numField('outline_height', 'Высота', m.p.height, 1)}
+      ${numField('outline_depth', 'Глубина', m.p.depth, 1)}
+      ${numField('outline_elev', 'От пола', m.p.elev, 1)}
+    </div>
+    <div class="btnrow">
+      <button id="outline_copy">Копировать на сцену</button>
+      <button id="outline_delete" class="danger">Удалить</button>
+    </div>`;
+  for (const [field, min] of Object.entries({ x: -Infinity, z: -Infinity, rot: -Infinity, width: 1, height: 1, depth: 1, elev: 0 })) {
+    const target = Object.hasOwn(m, field) ? m : m.p;
+    $(`#outline_${field}`).onchange = ({ target: input }) => {
+      if (!input.value.trim() || !Number.isFinite(+input.value)) { input.value = target[field]; return; }
+      commit();
+      target[field] = Math.max(min, +input.value);
+      refresh();
+    };
+  }
+  $('#outline_name').onchange = ({ target }) => { commit(); m.name = target.value.trim(); refresh(); };
+  $('#outline_copy').onclick = () => duplicateSelection();
+  $('#outline_delete').onclick = () => {
+    commit();
+    project.modules = project.modules.filter((q) => q !== m);
+    sel = emptySel();
+    refresh();
+  };
+}
+
+function countertopById(id) {
+  return id ? build?.items.find((it) => it.module.id === id)?.countertop : null;
+}
+
+function patchCountertop(id, patch) {
+  const top = countertopById(id);
+  if (!top) return;
+  const index = project.countertops.findIndex((t) => t.id === id);
+  const { manual, ...record } = top;
+  commit();
+  if (index >= 0) Object.assign(project.countertops[index], patch);
+  else project.countertops.push({ ...record, ...patch });
+  sel = { ...emptySel(), moduleId: id };
+  refresh();
+}
+
+function renderCountertopProps(el, top) {
+  el.innerHTML = `
+    <h3>Столешница</h3>
+    ${top.manual ? '' : '<p class="muted">Размеры рассчитаны по ряду. После первой правки столешница станет самостоятельной.</p>'}
+    <label>Наименование<input id="top_name" type="text" value="${escHtml(top.name || '')}"></label>
+    <label>Материал<select id="top_mat">${opt(matsByKind('top'), top.mat)}</select></label>
+    <div class="props-grid">
+      ${numField('top_x', 'X', top.x, 10)}
+      ${numField('top_z', 'Z', top.z, 10)}
+      ${numField('top_width', 'Длина', top.width, 10)}
+      ${numField('top_depth', 'Глубина', top.depth, 10)}
+      ${numField('top_thickness', 'Толщина', top.thickness, 1)}
+      ${numField('top_elev', 'Низ от пола', top.elev, 10)}
+      ${numField('top_rot', 'Поворот °', top.rot, 15)}
+    </div>
+    <p class="muted">Потяните за маркер на кромке, чтобы изменить длину или глубину.</p>
+    ${top.manual ? `<div class="btnrow"><button type="button" id="top_remove">${top.moduleIds?.length ? 'Вернуть размеры по ряду' : 'Удалить'}</button></div>` : ''}`;
+  for (const [field, minimum] of Object.entries({ x: -Infinity, z: -Infinity, width: 50, depth: 50, thickness: 1, elev: 0, rot: -Infinity })) {
+    $(`#top_${field}`).onchange = (e) => {
+      const input = e.target;
+      if (!input.value.trim() || !Number.isFinite(+input.value)) { input.value = top[field]; return; }
+      patchCountertop(top.id, { [field]: Math.max(minimum, +input.value) });
+    };
+  }
+  $('#top_name').onchange = (e) => patchCountertop(top.id, { name: e.target.value.trim() });
+  $('#top_mat').onchange = (e) => patchCountertop(top.id, { mat: e.target.value, thickness: th(e.target.value) });
+  if ($('#top_remove')) $('#top_remove').onclick = () => {
+    commit();
+    project.countertops = project.countertops.filter((t) => t.id !== top.id);
+    if (!top.moduleIds?.length) sel = emptySel();
+    refresh();
+  };
+}
+
 function renderFixtureProps(el, f) {
   if (!f) { sel.fixtureId = null; return renderProps(); }
   if (f.type === 'userobj') return renderUserObjProps(el, f);
@@ -1712,7 +1864,7 @@ function renderFixtureProps(el, f) {
     $('#fx_center').onclick = () => { commit(); f.lx = center; refresh(); };
     $('#fx_unbind').onclick = () => {
       commit();
-      const w = resolveFixture(project, f);
+      const w = resolveFixture(project, f, build);
       Object.assign(f, { x: Math.round(w.x), z: Math.round(w.z), elev: Math.round(w.elev), rot: w.rot, moduleId: null });
       refresh();
     };
@@ -1722,6 +1874,8 @@ function renderFixtureProps(el, f) {
     const type = resolveFixtureType(f.type);
     const isComm = def?.kind === 'pipe' || isWallPlateKind(def?.kind);
     const isSocketBlock = type === 'socket_block';
+    const mounted = f.wallMount;
+    const edgeIndex = mounted ? project.room.wallIds.indexOf(mounted.wallId) : -1;
     const sizeFields = isComm
       ? (def.kind === 'pipe'
         ? `${numField('fx_diam', 'Диаметр Ø', Math.round(Math.max(dims.w, dims.d)), 2)}
@@ -1736,15 +1890,18 @@ function renderFixtureProps(el, f) {
       : '';
     el.innerHTML = head + `
       <div class="props-grid">
-        ${numField('fx_x', 'X', f.x, 10)}
-        ${numField('fx_z', 'Z', f.z, 10)}
-        ${numField('fx_elev', 'Высота от пола', f.elev, 10)}
-        ${numField('fx_rot', 'Поворот °', f.rot || 0, 90)}
+        ${mounted
+          ? numField('fx_wall_offset', `Стена ${roomWallLabel(edgeIndex)}. Отступ до центра`, mounted.offset, 10)
+          : numField('fx_x', 'X', f.x, 10) + numField('fx_z', 'Z', f.z, 10)}
+        ${numField('fx_elev', mounted ? 'Центр от пола' : 'Высота от пола', f.elev, 10)}
+        ${mounted ? '' : numField('fx_rot', 'Поворот °', f.rot || 0, 90)}
         ${sizeFields}
       </div>
-      ${isComm ? '<p class="muted">Манипулятор: стрелки RGB — сдвиг; 3 пунктирных кольца — поворот X/Y/Z (онлайн); кубики — растяжение. Наведение подсвечивает элемент.</p>' : ''}
+      ${mounted ? '<p class="muted">Стрелки перемещают объект вдоль стены и по высоте. Кубики меняют габариты.</p>'
+        : isComm ? '<p class="muted">Манипулятор: стрелки RGB — сдвиг; 3 пунктирных кольца — поворот X/Y/Z (онлайн); кубики — растяжение. Наведение подсвечивает элемент.</p>' : ''}
       <label>Наименование<input type="text" id="fx_name" value="${f.name || ''}"></label>
-      <div class="btnrow"><button id="fx_rot">Повернуть 90°</button><button id="fx_del" class="danger">Удалить</button></div>`;
+      <div class="btnrow">${mounted ? '' : '<button id="fx_rot">Повернуть 90°</button>'}<button id="fx_del" class="danger">Удалить</button></div>`;
+    bind('fx_wall_offset', (i) => { mounted.offset = Math.max(0, Math.min(+i.value, floorWallLen(project.room, edgeIndex))); });
     bind('fx_x', (i) => f.x = +i.value);
     bind('fx_z', (i) => f.z = +i.value);
     bind('fx_elev', (i) => f.elev = +i.value);
@@ -1767,7 +1924,7 @@ function renderFixtureProps(el, f) {
       bind('fx_h', (i) => { f.h = Math.max(10, +i.value); });
       bind('fx_d', (i) => { f.d = Math.max(4, +i.value); });
     }
-    $('#fx_rot').onclick = () => { commit(); f.rot = ((+f.rot || 0) + 90) % 360; refresh(); };
+    if ($('#fx_rot')) $('#fx_rot').onclick = () => { commit(); f.rot = ((+f.rot || 0) + 90) % 360; refresh(); };
   }
   bind('fx_name', (i) => { f.name = i.value.trim(); });
   $('#fx_del').onclick = () => { commit(); project.fixtures = project.fixtures.filter((q) => q !== f); sel.fixtureId = null; refresh(); };
@@ -1809,12 +1966,13 @@ function renderUserObjProps(el, f) {
     </div>
     <label>Наименование<input type="text" id="fx_name" value="${escHtml(f.name || '')}"></label>
     <div class="btnrow">
+      <button id="uo_dock">Пристыковать к…</button>
       <button id="uo_floor" title="Опустить на пол">На пол</button>
       <button id="uo_wall" title="Прижать спиной к ближайшей стене">К стене</button>
       <button id="uo_reset" ${it ? '' : 'disabled'} title="Габарит как в каталоге">Исходный размер</button>
     </div>
     <div class="btnrow"><button id="fx_rot">Повернуть 90°</button><button id="fx_del" class="danger">Удалить</button></div>
-    <p class="muted">Манипулятор: стрелки — сдвиг, кольца — поворот, кубики — размер (с замком пропорций — равномерно).</p>`;
+    <p class="muted">При перетаскивании удерживайте Alt для стыковки к стене. Стрелки сдвигают объект, кольца поворачивают его, кубики меняют размер.</p>`;
 
   const setSize = (ax, v) => {
     v = Math.max(ax === 'd' ? 4 : 8, +v || 0);
@@ -1849,6 +2007,7 @@ function renderUserObjProps(el, f) {
     f.place = toWall ? 'wall' : 'floor';
   });
   bind('fx_name', (i) => f.name = i.value.trim());
+  $('#uo_dock').onclick = () => startObjPlacement(f, false);
   $('#uo_floor').onclick = () => {
     commit();
     f.elev = f.place === 'wall' ? Math.round(fixtureDims(f).h / 2) : 0;
@@ -2105,7 +2264,7 @@ const actions = {
     refresh();
     openRoomPlan(true);
   },
-  importEkkd: () => $('#fileEkkd').click(),
+  importEkkd: () => techId ? $('#techFiles').click() : $('#fileEkkd').click(),
   demoKitchen: async () => {
     if (project.modules.length && !confirm('Открыть «Кухня Самолет (пример)»? Текущий проект можно вернуть через ?.')) return;
     try {
@@ -2193,9 +2352,14 @@ $('#fileEkkd').onchange = async (e) => {
 };
 
 window.addEventListener('keydown', (e) => {
-  if (e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT' || e.target.tagName === 'TEXTAREA') return;
+  if (e.target.closest?.('input, select, textarea, [contenteditable="true"]')) return;
   const chord = e.ctrlKey || e.metaKey;
   const k = e.key.toLowerCase();
+  const copyShortcut = e.code === 'KeyD' || (e.code === 'KeyC' && window.getSelection()?.isCollapsed !== false);
+  if (chord && !e.shiftKey && !e.altKey && !e.repeat && copyShortcut && duplicateSelection()) {
+    e.preventDefault();
+    return;
+  }
   // Ctrl+Z — назад; Ctrl+Y / Ctrl+Shift+Z — вперёд (любые действия на сцене)
   if (chord && k === 'z' && !e.shiftKey) { e.preventDefault(); doUndo(); return; }
   if (chord && (k === 'y' || (k === 'z' && e.shiftKey))) { e.preventDefault(); doRedo(); return; }
@@ -2221,7 +2385,7 @@ window.addEventListener('keydown', (e) => {
     sel = emptySel();
     viewer.setMode('select');
     placeEntry = null;
-    placeUserObjEntry = null;
+    fixtureCopy = null;
     updateModeBadge();
     try { renderUserObjectsLib(); } catch (_) {}
     refresh();
@@ -2423,8 +2587,6 @@ log('Готово. Вкладка «ТЗ > ИИ» — опросник для с
 
 // ===== Keystone patches (viewport bar, column resize, constructions place) =====
 let placeCtorEntry = null;
-/** Запись личного каталога, выбранная для постановки (type=userobj). */
-let placeUserObjEntry = null;
 let planEditLayer = 'floor';
 let _planResizeObs = null;
 let _planLastW = 0;
@@ -2490,7 +2652,7 @@ function renderWallPropsPanel(part) {
 
 async function placeCommOnWall(part) {
   const segs = roomWallSegments(project.room);
-  const seg = segs[part.edgeIndex];
+  const seg = segs.find((s) => s.edgeIndex === part.edgeIndex);
   if (!seg) return;
   const tx = (seg.x2 - seg.x1) / seg.len, tz = (seg.z2 - seg.z1) / seg.len;
   const along = Math.round(((part.point?.x ?? seg.midX) - seg.x1) * tx + ((part.point?.z ?? seg.midZ) - seg.z1) * tz);
@@ -2512,8 +2674,15 @@ async function placeCommOnWall(part) {
     : 'socket_block';
   const wall = seg.wall || 'back';
   const pose = placeOnWall(project.room, wall, +res.offset || 0, 0, 40);
-  commit();
   const f = createFixture(type, pose.x, pose.z, pose.rot, +res.elev || 1100);
+  if (isWallPlateKind(FIXTURE_CATALOG[type].kind)) {
+    f.wallMount = { wallId: project.room.wallIds[seg.edgeIndex], offset: Math.max(0, +res.offset || 0) };
+    if (!wallMountedFixturePose(project.room, f)) {
+      log('Объект не помещается на выбранной стене', 'warn');
+      return;
+    }
+  }
+  commit();
   project.fixtures.push(f);
   refresh();
   log(`Коммуникация ${fixtureTitle(f)} на стене ${part.letter} @ ${res.offset}/${res.elev}`, 'ok');
@@ -2586,6 +2755,7 @@ function shiftRoomContents(dx, dz) {
   };
   (project.modules || []).forEach(mv);
   (project.fixtures || []).filter((f) => !f.moduleId).forEach(mv);
+  project.countertops.forEach(mv);
   (project.room.obstacles || []).forEach(mv);
   (project.room.ceiling?.samples || []).forEach(mv);
   log(`Содержимое комнаты сдвинуто вместе с планом (${dx}, ${dz} мм)`, 'info');
@@ -2631,6 +2801,13 @@ function openRoomPlan(isNew = false) {
       room.wallNames = wallNames;
       ensureAdvancedFields(room);
       const lost = remapRoomWalls(room, ops, oldIds, oldLens, oldColors, walls);
+      for (const f of project.fixtures) {
+        const mount = f.wallMount;
+        if (!mount) continue;
+        const i = room.wallIds.indexOf(mount.wallId);
+        const oldLength = oldLens[oldIds.indexOf(mount.wallId)];
+        if (walls[i]?.reversed && oldLength != null) mount.offset = Math.max(0, oldLength - mount.offset);
+      }
       if (!isNew) shiftRoomContents(shift.dx, shift.dz);
       ensureAdvancedFields(room);
       planEditLayer = 'floor';
@@ -2723,70 +2900,176 @@ function renderPlanEditor() {
 function renderConstructionsLib() {
   const el = document.querySelector('#constructionsLib');
   if (!el || !CONSTRUCTION_CATALOG) return;
-  const activeId = viewer.mode === 'placeCtor' ? (placeCtorEntry?.id || viewer.placeCtor?.id) : null;
+  const activeId = viewer.placeCtor?.id || viewer.surfacePlacement?.source.id;
   el.innerHTML = CONSTRUCTION_CATALOG.map((c) => `
     <button type="button" class="ctor-card${activeId === c.id ? ' active' : ''}" data-ctor="${c.id}">
       <div class="ctor-ico">${(CTOR_ICONS && CTOR_ICONS[c.id]) || ''}</div>
       <div class="ctor-title">${c.title}</div>
       <div class="muted">${c.kind === 'opening' ? `${c.width}×${c.height}` : `${c.w}×${c.d}`}</div>
-    </button>`).join('');
+    </button>`).join('') + (techId ? ['outline_wall', 'outline_base', 'outline_tall'] : []).map((type) => {
+      const def = MODULE_TYPES[type];
+      return `<button type="button" class="ctor-card" data-outline="${type}">
+        <div class="ctor-title">${def.title}</div>
+        <div class="muted">${def.p.width}×${def.p.height}×${def.p.depth}</div>
+      </button>`;
+    }).join('');
+  el.querySelectorAll('[data-outline]').forEach((node) => {
+    node.onclick = () => {
+      const type = node.dataset.outline;
+      placeEntry = { type, name: MODULE_TYPES[type].title };
+      viewer.placeRot = 0;
+      viewer.setMode('place');
+      viewer.previewAtPointer();
+      updateModeBadge();
+      log(`Постановка «${placeEntry.name}»: клик по сцене. Esc — отмена.`, 'ok');
+    };
+  });
   el.querySelectorAll('[data-ctor]').forEach((node) => {
     node.onclick = () => {
       const c = CONSTRUCTION_CATALOG.find((q) => q.id === node.dataset.ctor);
       if (!c) return;
+      if (c.kind !== 'opening') {
+        startObstaclePlacement(c, true);
+        return;
+      }
       placeCtorEntry = c;
       viewer.setMode('placeCtor', c);
       updateModeBadge();
       renderConstructionsLib();
-      log(c.kind === 'opening'
-        ? `Постановка «${c.title}»: клик по стене. Esc — отмена.`
-        : `Постановка «${c.title}»: клик по полу. Esc — отмена.`, 'ok');
+      log(`Постановка «${c.title}»: клик по стене. Esc — отмена.`, 'ok');
     };
   });
 }
 
-function placeCtorAt(ctor, hit, rot = 0) {
+function startObstaclePlacement(source, newObject, copying = false) {
+  const roomHeight = +project.room.height || 2700;
+  const height = Math.max(10, +source.y1 - +source.y0);
+  const h = newObject && !copying ? Math.min(height, roomHeight) : height;
+  const bottom = newObject && !copying ? Math.min(+source.y0, roomHeight - h) : +source.y0;
+  startSurfacePlacement(source, newObject, 'obstacle', { w: +source.w, h, d: +source.d, bottom },
+    newObject ? 'free' : 'wall');
+}
+
+function startObjPlacement(source, newObject, copying = false) {
+  const { w, h, d } = fixtureDims(source);
+  const onWall = source.place === 'wall';
+  const bottom = newObject && !copying ? 0 : (+source.elev || 0) - (onWall ? h / 2 : 0);
+  startSurfacePlacement(source, newObject, 'obj', {
+    w, h, d, bottom, followCursorY: newObject && !copying, onWorktop: !onWall && !copying,
+  }, copying || (newObject && !onWall) ? 'free' : 'wall');
+}
+
+function startNewCountertop(source = null) {
+  const mat = source?.mat || project.settings.topMat;
+  const top = { width: 1200, depth: 600, thickness: th(mat), elev: 870, rot: 0, ...source,
+    title: 'Столешница', mat, moduleIds: [] };
+  startSurfacePlacement(top, true, 'countertop',
+    { w: top.width, d: top.depth, h: top.thickness, bottom: top.elev }, 'free');
+}
+
+function duplicateSelection() {
+  if (viewer.mode !== 'select' || viewer.tapeMode || viewer.press?.dragging) return false;
+  const ob = project.room.obstacles?.find((item) => item.id === sel.obstacleId);
+  const op = project.room.openings?.find((item) => item.id === sel.openingId);
+  const fx = fix(sel.fixtureId);
+  const top = countertopById(sel.moduleId);
+  const module = mod(sel.moduleId);
+  if (ob) startObstaclePlacement(structuredClone(ob), true, true);
+  else if (op) {
+    const title = op.type === 'door' ? 'Дверь' : 'Окно';
+    const ctor = { ...structuredClone(op), kind: 'opening', title, copying: true };
+    viewer.setMode('placeCtor', ctor);
+    updateModeBadge();
+  } else if (fx?.type === 'userobj') startObjPlacement(structuredClone(fx), true, true);
+  else if (fx) {
+    const type = resolveFixtureType(fx.type);
+    const def = FIXTURE_CATALOG[type];
+    if (!def) return false;
+    const source = resolveFixture(project, fx, build);
+    startPlaceFixture({ ...def, id: type }, structuredClone(source));
+  } else if (top) startNewCountertop(top);
+  else if (module) {
+    placeEntry = { type: module.type, name: moduleTitle(module), p: module.p, mat: module.mat, copy: structuredClone(module) };
+    viewer.setMode('place');
+    viewer.placeRot = +module.rot || 0;
+    updateModeBadge();
+  } else return false;
+  viewer.previewAtPointer();
+  log('Копия готова к установке. Клик — поставить, Esc — отменить.', 'ok');
+  return true;
+}
+
+function startSurfacePlacement(source, newObject, kind, size, surface) {
+  placeCtorEntry = null;
+  viewer.setMode('placeSurface', {
+    source, newObject, kind, ...size, title: source.name || source.title || 'Объект',
+    surface, side: 'back', rot: +source.rot || 0,
+  });
+  updateModeBadge();
+  renderConstructionsLib();
+  renderUserObjectsLib();
+  renderCommLib();
+}
+
+function placeSurfaceObject(data, pose) {
+  const { source, kind, newObject, w, h, d } = data;
+  const { x, z, bottom, rot } = pose;
+  const round = (n) => Math.round(n * 1000) / 1000;
+  const valid = kind === 'obstacle' ? project.room.obstacles?.includes(source) : project.fixtures.includes(source);
+  if (!newObject && !valid) {
+    viewer.h.onCancelPlace?.();
+    return;
+  }
+  commit();
+  if (kind === 'obstacle') {
+    const ob = newObject ? newObstacle({ name: data.title, w, d, color: source.color ?? 0xb0a090 }) : source;
+    Object.assign(ob, { x: round(x - w / 2), z: round(z - d / 2), y0: round(bottom), y1: round(bottom + h), rot });
+    if (newObject) (project.room.obstacles ||= []).push(ob);
+    sel = { ...emptySel(), obstacleId: ob.id };
+  } else if (kind === 'countertop') {
+    const id = '__top_' + newId();
+    const a = localToWorld({ x, z, rot }, -w / 2, 0, -d / 2);
+    const { width, depth, thickness, mat, name } = source;
+    project.countertops.push({ id, x: round(a.x), z: round(a.z), elev: round(bottom), rot, width, depth, thickness, mat, name, moduleIds: [] });
+    sel = { ...emptySel(), moduleId: id };
+  } else {
+    const created = newObject ? createFixture('userobj') : null;
+    const f = newObject ? { ...created, ...source, id: created.id } : source;
+    Object.assign(f, {
+      x: round(x), z: round(z), elev: round(bottom + (f.place === 'wall' ? h / 2 : 0)), rot,
+      rx: 0, rz: 0, edgeIndex: null, nx: null, nz: null,
+    });
+    if (newObject) project.fixtures.push(f);
+    sel = { ...emptySel(), fixtureId: f.id };
+  }
+  viewer.setMode('select');
+  updateModeBadge();
+  refresh();
+  log(`Установлен объект «${data.title}»`, 'ok');
+}
+
+function placeCtorAt(ctor, hit) {
   if (!ctor || !hit) return;
   commit();
   unifyRoomPlan(project.room);
-  if (ctor.kind === 'opening') {
-    const segs = roomWallSegments(project.room);
-    const ei = hit.edgeIndex != null ? +hit.edgeIndex : 0;
-    const seg = segs[ei];
-    const w = +ctor.width || 900;
-    let offset = 500;
-    let wall = hit.wall || seg?.wall || 'back';
-    if (seg && hit.point) {
-      const tx = (seg.x2 - seg.x1) / seg.len;
-      const tz = (seg.z2 - seg.z1) / seg.len;
-      const along = (hit.point.x - seg.x1) * tx + (hit.point.z - seg.z1) * tz;
-      offset = Math.max(0, Math.round(along - w / 2));
-      wall = seg.wall || wall;
-    }
-    let sill = +ctor.sill || 0;
-    if (ctor.type === 'window' && hit.y != null) sill = Math.max(0, Math.round(hit.y - (+ctor.height || 1400) / 2));
-    if (ctor.type === 'door') sill = 0;
-    const op = newOpening({
-      wall, edgeIndex: ei, type: ctor.type,
-      offset, width: w, sill, height: +ctor.height || 2100,
-    });
-    project.room.openings.push(op);
-    sel = { ...emptySel(), openingId: op.id };
-    log(`Проём «${ctor.title}» · ${roomWallLabel(ei)} · ${offset}`, 'ok');
-  } else {
-    const w = +ctor.w || 400, d = +ctor.d || 400;
-    const x = Math.round((hit.point?.x ?? 500) - w / 2);
-    const z = Math.round((hit.point?.z ?? 500) - d / 2);
-    const ob = newObstacle({
-      w, d, y0: +ctor.y0 || 0, y1: Math.min(+ctor.y1 || 2700, project.room.height || 2700),
-      name: ctor.name || ctor.title, x, z, rot: rot || 0,
-    });
-    (project.room.obstacles ||= []).push(ob);
-    sel = { ...emptySel(), obstacleId: ob.id };
-    log(`Конструкция «${ctor.title}» @ ${x},${z}`, 'ok');
+  const ei = hit.edgeIndex;
+  const seg = roomWallSegments(project.room).find((s) => s.edgeIndex === ei);
+  const width = +ctor.width || 900;
+  const height = +ctor.height || 2100;
+  const along = seg ? ((hit.point.x - seg.x1) * (seg.x2 - seg.x1) + (hit.point.z - seg.z1) * (seg.z2 - seg.z1)) / seg.len : 0;
+  const offset = Math.max(0, Math.round(along - width / 2));
+  const sill = ctor.copying ? (+ctor.sill || 0)
+    : ctor.type === 'window' ? Math.max(0, Math.round(hit.point.y - height / 2)) : 0;
+  const op = newOpening({ wall: seg?.wall || hit.wall, edgeIndex: ei, type: ctor.type, offset, width, sill, height,
+    ...(ctor.copying ? { frameColor: ctor.frameColor, color: ctor.color } : {}) });
+  project.room.openings.push(op);
+  sel = { ...emptySel(), openingId: op.id };
+  if (ctor.copying) {
+    viewer.setMode('select');
+    updateModeBadge();
   }
+  log(`Проём «${ctor.title}» · ${roomWallLabel(ei)} · ${offset}`, 'ok');
   refresh();
-  renderConstructionsLib();
 }
 
 function initColumnResize() {
@@ -2823,11 +3106,6 @@ function initColumnResize() {
   });
 }
 
-function setLineModeUi(on) {
-  viewer.setLineMode(!!on);
-  document.querySelector('#btnLinesBar')?.classList.toggle('active', !!viewer.lineMode);
-}
-
 function setTapeModeUi(on) {
   viewer.setTapeMode(!!on);
   document.querySelector('#btnTapeBar')?.classList.toggle('active', !!viewer.tapeMode);
@@ -2841,9 +3119,46 @@ viewer.h.onTapeMode = (on) => {
 viewer.h.onTapeHint = (msg) => log(msg, 'warn');
 viewer.h.onTapeMeasure = (mm) => log(`Замер: ${mm.toLocaleString('ru-RU')} мм`, 'ok');
 
+const surfaceBar = $('#surfacePlacementBar');
+const surfaceSelect = $('#placementSurface');
+const faceSelect = $('#placementFace');
+const surfaceHints = {
+  wall: 'Кликните по стене. Можно выбрать грань объекта.',
+  floor: 'Кликните по полу. R — поворот.',
+  ceiling: 'Кликните по полу под нужной точкой потолка. R — поворот.',
+};
+viewer.h.onSurfacePlacementHint = (hint) => {
+  if (surfaceBar.hidden) return;
+  const el = $('#placementSurfaceHint');
+  const text = hint || surfaceHints[surfaceSelect.value];
+  if (el.textContent !== text) el.textContent = text;
+};
+viewer.h.onSurfacePlacementMode = (data) => {
+  surfaceBar.hidden = !data || data.newObject;
+  if (surfaceBar.hidden) return;
+  surfaceSelect.value = data.surface;
+  faceSelect.value = data.side;
+  $('#placementFaceLabel').hidden = data.surface !== 'wall';
+  viewer.h.onSurfacePlacementHint('');
+};
+surfaceSelect.onchange = faceSelect.onchange = () => {
+  $('#placementFaceLabel').hidden = surfaceSelect.value !== 'wall';
+  viewer.h.onSurfacePlacementHint('');
+  viewer.setPlacementSurface(surfaceSelect.value, faceSelect.value);
+};
+surfaceBar.addEventListener('keydown', (e) => {
+  if (e.key !== 'Escape') return;
+  e.preventDefault();
+  e.stopPropagation();
+  viewer.h.onCancelPlace?.();
+});
+$('#cancelSurfacePlacement').onclick = () => viewer.h.onCancelPlace?.();
+$('#newCountertop').onclick = () => startNewCountertop();
+
 // wire viewer placeCtor / wall hooks if viewer already constructed
 if (typeof viewer !== 'undefined' && viewer.h) {
-  viewer.h.onPlaceCtor = (ctor, hit, rot) => placeCtorAt(ctor, hit, rot);
+  viewer.h.onPlaceCtor = placeCtorAt;
+  viewer.h.onPlaceSurface = placeSurfaceObject;
   viewer.h.onPlaceCtorHint = (msg) => log(msg, 'warn');
   viewer.h.onWallSelect = (part) => {
     if ($('#commsMode')?.checked && part?.kind === 'wall') {
@@ -2899,7 +3214,6 @@ if (typeof viewer !== 'undefined' && viewer.h) {
   const prevCancel = viewer.h.onCancelPlace;
   viewer.h.onCancelPlace = () => {
     placeCtorEntry = null;
-    placeUserObjEntry = null;
     prevCancel?.();
     viewer.setMode('select');
     if (typeof updateModeBadge === 'function') updateModeBadge();
@@ -2909,7 +3223,39 @@ if (typeof viewer !== 'undefined' && viewer.h) {
   };
 }
 
-document.querySelector('#btnLinesBar')?.addEventListener('click', () => setLineModeUi(!viewer.lineMode));
+const linesButton = $('#btnLinesBar');
+const lineOptions = $('#lineViewOptions');
+const setLineOptionsOpen = (open) => {
+  lineOptions.hidden = !open;
+  linesButton.setAttribute('aria-expanded', String(open));
+};
+linesButton.addEventListener('click', () => setLineOptionsOpen(lineOptions.hidden));
+lineOptions.addEventListener('click', (e) => {
+  const option = e.target.closest('button[data-line-mode]');
+  if (!option) return;
+  const mode = option.dataset.lineMode;
+  viewer.setLineMode(mode === 'off' ? false : mode);
+  linesButton.classList.toggle('active', !!viewer.lineMode);
+  for (const button of lineOptions.querySelectorAll('button')) {
+    const value = button.dataset.lineMode;
+    if (value === 'off') button.hidden = !viewer.lineMode;
+    else {
+      button.classList.toggle('active', value === mode);
+      button.setAttribute('aria-pressed', String(value === mode));
+    }
+  }
+  setLineOptionsOpen(false);
+  linesButton.focus();
+});
+document.addEventListener('click', (e) => {
+  if (!lineOptions.hidden && !e.target.closest?.('.line-view-menu')) setLineOptionsOpen(false);
+});
+linesButton.parentElement.addEventListener('keydown', (e) => {
+  if (e.key !== 'Escape' || lineOptions.hidden) return;
+  e.stopPropagation();
+  setLineOptionsOpen(false);
+  linesButton.focus();
+});
 document.querySelector('#btnTapeBar')?.addEventListener('click', () => {
   if (viewer.tapeMode) {
     viewer.clearTapeMeasures();
@@ -2993,7 +3339,29 @@ $('#uoImportBtn')?.addEventListener('click', async () => {
 });
 
 (async () => {
-  await gatePage();
+  if (!await gatePage({ orderEditor: !!techId })) return;
+  if (techId) {
+    const blank = (number) => ({ ...newProject(), name: `Заказ ${number}` });
+    const replace = (scene, resetHistory = false) => {
+      if (resetHistory) { undo.length = 0; redo.length = 0; }
+      else commit();
+      restoreSnapshot(JSON.stringify(scene));
+      viewer.setView('3d');
+    };
+    await setupTechEditor(techId, {
+      project: () => project, blank, log,
+      load: (scene) => replace(scene, true),
+      replace,
+      newScene: (number) => { replace(blank(number)); openRoomPlan(true); },
+      verifyExport: () => {
+        const errors = build.issues.filter((issue) => issue.level === 'error');
+        return !errors.length || confirm(`На сцене замечаний с ошибкой: ${errors.length}. Выгрузить скрипт?`);
+      },
+      exportScene: () => download(`${safeName()}_bazis.js`, toBazisSceneScript(project), 'text/javascript'),
+      onChange: (listener) => { onTechChange = listener; },
+    });
+    return;
+  }
   await loadSiteSettings();
   applySiteSettingsToDom(getSiteSettings());
   applySiteSettingsToProject(project);

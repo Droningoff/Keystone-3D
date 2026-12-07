@@ -1,14 +1,12 @@
-import { gatePage } from './authGate.js?v=20261127g';
-import {
-  loadUsers, listUsers, upsertUser, removeUser,
-  exportUsersJson, clearUsersOverride, getUsersBundle,
-} from './auth.js?v=20261127g';
+import { gatePage } from './authGate.js?v=20261207a';
+import { authRequest } from './auth.js?v=20261207a';
 import {
   loadSiteSettings, getSiteSettings, saveSiteSettingsOverride,
   exportSiteSettingsJson, clearSiteSettingsOverride,
 } from './siteSettings.js?v=20261127g';
 
 const $ = (s) => document.querySelector(s);
+let users = [];
 
 function status(msg, ok = true) {
   const el = $('#admStatus');
@@ -28,15 +26,15 @@ function download(name, text) {
 function renderUsers() {
   const tbody = $('#admUsersTable tbody');
   if (!tbody) return;
-  const users = listUsers();
   tbody.innerHTML = users.map((u) => `
     <tr data-login="${esc(u.login)}">
       <td><code>${esc(u.login)}</code></td>
       <td><input data-f="name" value="${esc(u.name || '')}"></td>
       <td>
         <select data-f="role">
-          <option value="user"${u.role !== 'admin' ? ' selected' : ''}>user</option>
-          <option value="admin"${u.role === 'admin' ? ' selected' : ''}>admin</option>
+          <option value="user"${u.role === 'user' ? ' selected' : ''}>Пользователь</option>
+          <option value="admin"${u.role === 'admin' ? ' selected' : ''}>Администратор</option>
+          <option value="tech"${u.role === 'tech' ? ' selected' : ''}>Техменеджер</option>
         </select>
       </td>
       <td><input data-f="active" type="checkbox"${u.active !== false ? ' checked' : ''}></td>
@@ -60,7 +58,7 @@ function renderUsers() {
         };
         const pw = tr.querySelector('[data-f="password"]').value;
         if (pw) patch.password = pw;
-        await upsertUser(patch);
+        users = await authRequest('admin/users/' + encodeURIComponent(login), 'PUT', patch);
         status(`Сохранён: ${login}`);
         renderUsers();
       } catch (e) {
@@ -70,7 +68,7 @@ function renderUsers() {
     tr.querySelector('[data-act="del"]').onclick = async () => {
       if (!confirm(`Удалить пользователя «${login}»?`)) return;
       try {
-        await removeUser(login);
+        users = await authRequest('admin/users/' + encodeURIComponent(login), 'DELETE');
         status(`Удалён: ${login}`);
         renderUsers();
       } catch (e) {
@@ -148,7 +146,7 @@ function wire() {
     if (!password) { status('Нужен пароль', false); return; }
     const name = prompt('Отображаемое имя:', login) || login;
     try {
-      await upsertUser({ login, password, name, role: 'user', active: true });
+      users = await authRequest('admin/users', 'POST', { login, password, name, role: 'user', active: true });
       status(`Создан: ${login}`);
       renderUsers();
     } catch (e) {
@@ -156,17 +154,19 @@ function wire() {
     }
   };
 
-  $('#admUsersExport').onclick = () => {
-    download('users.json', exportUsersJson(getUsersBundle()));
-    status('users.json скачан — положите в data/ на сервере');
+  $('#admUsersExport').onclick = async () => {
+    try {
+      download('users.json', JSON.stringify(await authRequest('admin/users?backup=1'), null, 2));
+      status('Резервная копия пользователей скачана');
+    } catch (e) { status(e.message, false); }
   };
 
-  $('#admUsersReset').onclick = async () => {
-    if (!confirm('Сбросить локальных пользователей к data/users.json?')) return;
-    clearUsersOverride();
-    await loadUsers({ force: true });
-    renderUsers();
-    status('Пользователи сброшены к файлу');
+  $('#admUsersReload').onclick = async () => {
+    try {
+      users = await authRequest('admin/users');
+      renderUsers();
+      status('Список обновлён');
+    } catch (e) { status(e.message, false); }
   };
 
   $('#admSettingsSave').onclick = () => {
@@ -191,11 +191,13 @@ function wire() {
 }
 
 (async () => {
-  await gatePage({ requireAdmin: true, redirectIfNotAdmin: 'index.html?v=20261127g' });
-  await loadUsers();
-  await loadSiteSettings();
-  wire();
-  renderUsers();
-  fillSettingsForm();
-  status('Готово');
+  try {
+    if (!await gatePage({ requireAdmin: true })) return;
+    users = await authRequest('admin/users');
+    await loadSiteSettings();
+    wire();
+    renderUsers();
+    fillSettingsForm();
+    status('Готово');
+  } catch (e) { status(e.message, false); }
 })();

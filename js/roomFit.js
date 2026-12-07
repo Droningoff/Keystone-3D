@@ -1,9 +1,9 @@
 // Отчёт пригодности кухни: влезает ли гарнитур в помещение.
-import { moduleBox, moduleLocalSize, moduleRow } from './model.js?v=20261110a';
+import { isOutlineModule, moduleBox, moduleFootprint, moduleHitsObstacle, moduleLocalSize, moduleRow } from './model.js?v=20261204h';
 import {
   isAdvanced, ensureAdvancedFields, ceilingHeightAt, footprintInsideRoom,
-  cornerAngleDeg, planAtHeight, roomBounds, isWallCorner,
-} from './roomGeom.js?v=20261127n';
+  cornerAngleDeg, planAtHeight, roomBounds, isWallCorner, volumeFootprintInsideRoom,
+} from './roomGeom.js?v=20261204h';
 
 /**
  * @returns {{ status: 'ok'|'warn'|'block', summary: string, items: Array<{level, code, text, moduleId?}> }}
@@ -24,11 +24,13 @@ export function validateFit(prj) {
   mods.forEach((m, i) => {
     const b = moduleBox(m);
     const n = i + 1;
-    const corners = [
+    const corners = isOutlineModule(m) ? moduleFootprint(m) : [
       { x: b.x1, z: b.z1 }, { x: b.x2, z: b.z1 },
       { x: b.x1, z: b.z2 }, { x: b.x2, z: b.z2 },
     ];
-    if (!footprintInsideRoom(room, corners, 5)) {
+    const inside = isOutlineModule(m) ? volumeFootprintInsideRoom(room, corners, b.y1, b.y2)
+      : footprintInsideRoom(room, corners, 5);
+    if (!inside) {
       items.push({ level: 'block', code: 'footprint', moduleId: m.id, text: `Модуль ${n} не помещается в контур комнаты` });
     }
     const hMin = Math.min(...corners.map((c) => ceilingHeightAt(room, c.x, c.z)));
@@ -123,7 +125,8 @@ export function validateFit(prj) {
     for (let i = 0; i < mods.length; i++) {
       const b = moduleBox(mods[i]);
       const ox2 = +ob.x + +ob.w, oz2 = +ob.z + +ob.d;
-      const hit = Math.min(b.x2, ox2) > Math.max(b.x1, +ob.x)
+      const hit = isOutlineModule(mods[i]) ? moduleHitsObstacle(mods[i], ob)
+        : Math.min(b.x2, ox2) > Math.max(b.x1, +ob.x)
         && Math.min(b.z2, oz2) > Math.max(b.z1, +ob.z)
         && Math.min(b.y2, +ob.y1) > Math.max(b.y1, +ob.y0);
       if (hit) {

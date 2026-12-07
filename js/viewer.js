@@ -5,8 +5,8 @@ import { LineSegments2 } from 'three/addons/lines/LineSegments2.js';
 import { LineSegmentsGeometry } from 'three/addons/lines/LineSegmentsGeometry.js';
 import { LineMaterial } from 'three/addons/lines/LineMaterial.js';
 import { MATERIALS } from './catalog.js?v=20261028m';
-import { panelBox, localToWorld } from './model.js?v=20261125m';
-import { buildFixtureMesh, FIXTURE_CATALOG, SINK_RIM, fixtureDims, fixtureCenter } from './fixtures.js?v=20261127k';
+import { panelBox, localToWorld, worldToLocal, frontT, moduleRow, DEFAULT_EDGE_WIDTH, moduleWallClearance, moduleLocalSize, isOutlineModule } from './model.js?v=20261204h';
+import { buildFixtureMesh, FIXTURE_CATALOG, SINK_RIM, fixtureDims, fixtureCenter } from './fixtures.js?v=20261204b';
 import { WALL_BY_ID } from './walls.js?v=20261110a';
 import {
   roomOutline, roomWallSegments, roomBounds, isAdvanced, ensureAdvancedFields,
@@ -14,12 +14,14 @@ import {
   isOpenRoom, wallEdgeCount, wallCornerFillPts, levelsWithPlans,
 } from './roomGeom.js?v=20261127n';
 import { buildHardwareMesh } from './hardware.js?v=20261029j';
+import { surfacePose, nearbyWallPose } from './placement.js?v=20261204d';
 
 /**
  * handlers:
  *  onPick(moduleId|null, panelKey|null, fixtureId|null)
  *  onMove(moduleId, x, z)
- *  onPlace(x, z, wall?)
+ *  onPlace(x, z, wall, y, rot, edgeIndex)
+ *  previewModule(x, z, wall, y, rot, edgeIndex) -> {x,z,rot,w,h,d,elev}|null
  *  onToggleFront(moduleId, panelKey)
  *  snap(moduleId, x, z) -> {x,z}
  *  dockSockets(excludeId|null) -> [{id,hostId,side,corner,x,y,z,strip*,pose?,ghost?}]
@@ -27,7 +29,6 @@ import { buildHardwareMesh } from './hardware.js?v=20261029j';
  *  onRoomPick(part) — { kind:'wall'|'ceiling', edgeIndex?, letter?, point, y }
  *  onRoomContext(part, clientX, clientY)
  *  onPickCtor(kind, id) — kind: 'obstacle'|'opening'
- *  onMoveObstacle(id, x, z)
  *  onMoveOpening(id, offset, sill?)
  *  onDraggingCtor(kind, id, fields) — live обновление полей в props
  *  onMoveFixture(id, {x,z,elev?})
@@ -40,9 +41,8 @@ export class Viewer {
     this.el = el;
     this.h = handlers;
     this.frontMode = 'show';
-    this.lineMode = false; // eKitchen «в линиях» — Ч/Б каркас
+    this.lineMode = false; // false | wire | visible
     this.mode = 'select'; // select | place | placeFixture | placeCtor
-    this.placeType = null;
     this.placeFixture = null;
     this.placeCtor = null; // { id, title, kind, ... } из CONSTRUCTION_CATALOG
     this.placeRot = 0;
@@ -93,6 +93,7 @@ export class Viewer {
     const dom = this.renderer.domElement;
     dom.addEventListener('pointerdown', (e) => this._down(e));
     dom.addEventListener('pointermove', (e) => this._move(e));
+    dom.addEventListener('pointerleave', () => { this.lastScenePointer = null; });
     dom.addEventListener('pointerup', (e) => this._up(e));
     // dblclick браузера часто срывается из?за пересборки сцены на клике — дублируем своей логикой в _up
     dom.addEventListener('dblclick', (e) => { e.preventDefault(); this._dbl(e); });
@@ -100,6 +101,7 @@ export class Viewer {
     window.addEventListener('keydown', (e) => this._key(e));
     window.addEventListener('keyup', (e) => this._keyup(e));
     window.addEventListener('blur', () => {
+      this._showWallSnap(null);
       this.ctrlHeld = false;
       this.shiftHeld = false;
       this.keysHeld.clear();
@@ -131,11 +133,13 @@ export class Viewer {
     this.roomGroup = new THREE.Group();
     this.roomEdgeGroup = new THREE.Group(); // окантовка отдельно — видна и в режиме «В линиях»
     this.furnGroup = new THREE.Group();
+    this.countertopGroup = new THREE.Group();
     this.fixGroup = new THREE.Group();
     this.ghostGroup = new THREE.Group();
     this.dockGroup = new THREE.Group();
     this.measureGroup = new THREE.Group(); // сетка + размеры
     this.moduleDimGroup = new THREE.Group(); // размеры модулей W/D/H (как на эскизах)
+    this.moduleWallGapGroup = new THREE.Group();
     this.wallHandleGroup = new THREE.Group(); // интерактивные точки пол/yRef/потолок
     this.wallHandleBaseGroup = new THREE.Group(); // пунктир базового состояния при drag
     this.fixHandleGroup = new THREE.Group(); // ручки растягивания коммуникаций
@@ -144,8 +148,8 @@ export class Viewer {
     this.tapeMode = false;
     this.tapePending = null; // THREE.Vector3 | null
     this.scene.add(
-      this.roomGroup, this.roomEdgeGroup, this.furnGroup, this.fixGroup, this.ghostGroup,
-      this.dockGroup, this.measureGroup, this.moduleDimGroup, this.wallHandleGroup, this.wallHandleBaseGroup,
+      this.roomGroup, this.roomEdgeGroup, this.furnGroup, this.countertopGroup, this.fixGroup, this.ghostGroup,
+      this.dockGroup, this.measureGroup, this.moduleDimGroup, this.moduleWallGapGroup, this.wallHandleGroup, this.wallHandleBaseGroup,
       this.fixHandleGroup, this.ctorLineGroup, this.tapeGroup,
     );
     this._wallHandleBaseline = null;
@@ -287,18 +291,53 @@ export class Viewer {
 
   setMode(mode, payload = null) {
     this.mode = mode;
-    this.placeType = mode === 'place' ? payload : null;
     this.placeFixture = mode === 'placeFixture' ? payload : null;
     this.placeCtor = mode === 'placeCtor' ? payload : null;
     this.ghostGroup.clear();
-    if (mode === 'place' || mode === 'placeFixture' || mode === 'placeCtor') {
+    this._showWallSnap(null);
+    if (this.surfaceGhost) {
+      this.surfaceGhost.geometry.dispose();
+      this.surfaceGhost.material.dispose();
+      this.surfaceMarker.geometry.dispose();
+      this.surfaceMarker.material.dispose();
+      this.surfaceGhost = null;
+      this.surfaceMarker = null;
+    }
+    this.surfacePlacement = mode === 'placeSurface' ? payload : null;
+    this.surfacePointer = null;
+    if (this.surfacePlacement) {
+      this.placeRot = payload.rot;
+      this.surfaceGhost = new THREE.Mesh(
+        new THREE.BoxGeometry(payload.w, payload.h, payload.d),
+        new THREE.MeshBasicMaterial({ transparent: true, opacity: 0.42, depthWrite: false }),
+      );
+      this.surfaceMarker = new THREE.Mesh(
+        new THREE.RingGeometry(24, 35, 24),
+        new THREE.MeshBasicMaterial({ color: 0x0d9488, side: THREE.DoubleSide, depthTest: false, depthWrite: false }),
+      );
+      this.surfaceMarker.renderOrder = 1;
+    }
+    if (mode.startsWith('place')) {
       this.roomSel = null;
       this.setPropFocus(null);
       this._applyRoomHighlight();
       if (this.tapeMode) this.setTapeMode(false);
     }
     this.el.style.cursor = mode.startsWith('place') ? 'crosshair' : (this.tapeMode ? 'crosshair' : '');
+    this._rebuildModuleWallGaps();
     this._applyViewControls(this.navMode || 'orbit');
+    this.h.onSurfacePlacementMode?.(this.surfacePlacement);
+  }
+
+  setPlacementSurface(surface, side) {
+    if (!this.surfacePlacement) return;
+    this.surfacePlacement.surface = surface;
+    this.surfacePlacement.side = side;
+    if (this.surfacePointer) this._updateGhost(this.surfacePointer);
+  }
+
+  previewAtPointer() {
+    if (this.mode.startsWith('place') && this.lastScenePointer) this._updateGhost(this.lastScenePointer);
   }
 
   /** Рулетка: два клика по сцене → расстояние в мм. */
@@ -308,6 +347,7 @@ export class Viewer {
     if (!next) {
       this.tapePending = null;
       this._clearTapePreview();
+      this._rebuildModuleWallGaps();
     } else {
       this.setMode('select');
     }
@@ -757,9 +797,10 @@ export class Viewer {
    * eKitchen «Посмотреть в линиях» (butt_bw / EnableCortonaWiseWireFrame):
    * белый фон, чёрные рёбра (EdgesGeometry ≈ IndexedFaceSetWithEdges), без заливки/текстур.
    */
-  setLineMode(on) {
-    const next = !!on;
-    this.lineMode = next;
+  setLineMode(mode) {
+    if (this.lineMode === mode) return;
+    this.lineMode = mode;
+    const next = !!mode;
     this.scene.background = new THREE.Color(next ? 0xffffff : 0xe9ebee);
     if (next) {
       // не перезаписывать сохранённый свет нулями при повторном включении
@@ -796,28 +837,37 @@ export class Viewer {
     }
   }
 
-  /** Ч/Б: почти невидимая заливка (pick) — контур даёт EdgesGeometry / wireframe. */
+  /** В режиме видимых контуров белые поверхности заслоняют скрытые рёбра. */
   _lineFillMat() {
+    if (this.lineMode === 'visible') {
+      return new THREE.MeshBasicMaterial({
+        color: 0xffffff, side: THREE.DoubleSide,
+        polygonOffset: true, polygonOffsetFactor: 1, polygonOffsetUnits: 1,
+      });
+    }
     return new THREE.MeshBasicMaterial({
       color: 0xffffff, transparent: true, opacity: 0.01, depthWrite: false, side: THREE.DoubleSide,
     });
   }
 
   _lineEdgeMat() {
-    return new THREE.LineBasicMaterial({ color: 0x000000, depthTest: true, depthWrite: false });
+    return new THREE.LineBasicMaterial({
+      color: 0x000000, depthTest: true, depthWrite: false,
+      // Прозрачный проход рендера выполняется после отрисовки всех непрозрачных поверхностей.
+      transparent: this.lineMode === 'visible',
+    });
   }
 
   _lineWireMat() {
     return new THREE.MeshBasicMaterial({ color: 0x000000, wireframe: true, side: THREE.DoubleSide });
   }
 
-  _toLineWire(root) {
+  _applyLineMaterials(root) {
     root.traverse((o) => {
       if (!o.isMesh || !o.geometry) return;
       o.material = this._lineFillMat();
       o.castShadow = false;
       o.receiveShadow = false;
-      // чёрный контур поверх почти невидимой заливки (как у мебели)
       if (!o.userData._lineEdges) {
         const edges = new THREE.LineSegments(new THREE.EdgesGeometry(o.geometry, 20), this._lineEdgeMat());
         edges.userData = { ...(o.userData || {}), lineEdge: true };
@@ -833,6 +883,10 @@ export class Viewer {
   _rebuildCtorLineOverlay() {
     const g = this.ctorLineGroup;
     if (!g) return;
+    for (const o of g.children) {
+      if (o.isLineSegments) o.geometry.dispose();
+      o.material.dispose();
+    }
     g.clear();
     if (!this.lineMode) {
       g.visible = false;
@@ -845,6 +899,10 @@ export class Viewer {
       src.traverse((o) => {
         if (!o.isMesh || !o.geometry) return;
         const fill = new THREE.Mesh(o.geometry, this._lineFillMat());
+        if (src === this.wallSnapTint?.mesh) {
+          fill.material.color.setHex(0x66c7b9);
+          fill.material.opacity = 0.75;
+        }
         o.matrixWorld.decompose(fill.position, fill.quaternion, fill.scale);
         fill.userData = { ...(o.userData || {}) };
         const edges = new THREE.LineSegments(new THREE.EdgesGeometry(o.geometry, 20), this._lineEdgeMat());
@@ -1200,6 +1258,7 @@ export class Viewer {
       this._roomSelBuilding = false;
     }
     if (!this._fixHandleDrag) this._rebuildFixtureHandles();
+    this._rebuildModuleWallGaps();
   }
 
   _hitCtor(e) {
@@ -1214,6 +1273,7 @@ export class Viewer {
       ctorKind: ud.ctorKind,
       ctorId: ud.ctorId,
       point: hit.point.clone(),
+      distance: hit.distance,
       object: hit.object,
       ud,
     };
@@ -1240,6 +1300,13 @@ export class Viewer {
     this._applyLayers();
   }
 
+  setModuleNumbersVisible(visible) {
+    for (const group of this.modGroups.values()) {
+      const badge = group.getObjectByName('moduleBadge');
+      if (badge) badge.visible = visible;
+    }
+  }
+
   _applyLayers() {
     const L = this.layers || {};
     if (this.floorMesh) this.floorMesh.visible = L.floor !== false;
@@ -1249,6 +1316,7 @@ export class Viewer {
     }
     if (this.furnGroup) this.furnGroup.visible = L.furniture !== false;
     if (this.moduleDimGroup) this.moduleDimGroup.visible = L.furniture !== false;
+    this.moduleWallGapGroup.visible = L.furniture !== false;
     if (this.fixGroup) {
       const wantFix = this._fixturesWanted !== false;
       this.fixGroup.visible = wantFix && (L.appliances !== false || L.communications !== false);
@@ -1269,11 +1337,11 @@ export class Viewer {
       if (o.isCSS2DObject && o.element?.parentNode) o.element.parentNode.removeChild(o.element);
     });
     g.clear();
-    // сохранить packs модульных размеров (группа moduleDimGroup)
+    // Сохраняем размеры из отдельных групп модулей.
     const keepMod = new Map();
     if (this._dimPacks) {
       for (const [id, p] of this._dimPacks) {
-        if (String(id).startsWith('m')) keepMod.set(id, p);
+        if (id.startsWith('m') || id.startsWith('c')) keepMod.set(id, p);
       }
     }
     this._dimPacks = keepMod;
@@ -1405,6 +1473,44 @@ export class Viewer {
     g.visible = this.showGrid || dimMode !== 'none';
   }
 
+  _rebuildModuleWallGaps(build = this.build, room = this.room) {
+    if (this._dimEdit) return;
+    const g = this.moduleWallGapGroup;
+    for (const o of g.children) {
+      const id = o.userData.dimId;
+      this._dimPacks?.delete(id);
+      if (this._selectedDimId === id) this._selectedDimId = null;
+      if (o.isCSS2DObject) o.element.remove();
+      else {
+        o.geometry.dispose();
+        o.material.dispose();
+      }
+    }
+    g.clear();
+    if (!room || this.mode !== 'select' || this.tapeMode) return;
+    const pr = this.press;
+    const movingId = pr?.moduleId ?? (pr?.fixHandle?.kind === 'module' ? pr.fixHandle.id : null);
+    const id = movingId ?? this.sel?.moduleId;
+    const item = id && build?.items.find((it) => !it.virtual && it.module.id === id);
+    if (!item) return;
+
+    let gap = moduleWallClearance(room, item.module);
+    if (movingId) {
+      if (gap) pr.wallGapEdge = gap.edgeIndex;
+      else if (pr.wallGapEdge != null) gap = moduleWallClearance(room, item.module, pr.wallGapEdge);
+    }
+    if (!gap) return;
+
+    const { a, tx, tz, nx, nz, length, left, end, edgeIndex } = gap;
+    const y = Math.max(0, Math.min((+room.height || 2700) - 65, gap.y + 100));
+    const draw = (start, finish, side) => {
+      this._wallLenDash(g, a.x + start * tx, y, a.z + start * tz, a.x + finish * tx, y, a.z + finish * tz,
+        nx, nz, Math.round(finish - start), { kind: 'moduleWallGap', moduleId: id, edgeIndex, side });
+    };
+    draw(0, THREE.MathUtils.clamp(left, 0, length), 'left');
+    draw(THREE.MathUtils.clamp(end, 0, length), length, 'right');
+  }
+
   /**
    * Жирная окантовка: углы — ломаная по поясам; свободные концы открытого контура тоже.
    * Периметр пола/потолка — по реальному контуру. Чуть внутрь — без z-fight.
@@ -1478,7 +1584,7 @@ export class Viewer {
 
     const geo = new LineSegmentsGeometry();
     geo.setPositions(pts);
-    const lw = Math.max(1, Math.min(16, +room.edgeWidth || 4.5));
+    const lw = Math.max(1, Math.min(16, +room.edgeWidth || DEFAULT_EDGE_WIDTH));
     const mat = new LineMaterial({
       color: 0x0f172a,
       linewidth: lw,
@@ -1502,7 +1608,7 @@ export class Viewer {
 
   /** Толщина окантовки (px) без полной пересборки комнаты */
   setRoomEdgeWidth(px) {
-    const lw = Math.max(1, Math.min(16, +px || 4.5));
+    const lw = Math.max(1, Math.min(16, +px || DEFAULT_EDGE_WIDTH));
     if (this.room) this.room.edgeWidth = lw;
     for (const m of this.roomEdgeMats || []) {
       m.linewidth = lw;
@@ -1512,6 +1618,8 @@ export class Viewer {
 
   /** Длина стены / зазор: тонкий пунктир + подпись. edit — мета для dblclick. */
   _wallLenDash(g, x1, y1, z1, x2, y2, z2, nx, nz, text, edit = null) {
+    const moduleGap = edit?.kind === 'moduleWallGap';
+    const color = moduleGap ? 0x0f766e : 0x111111;
     // внутрь комнаты + без depthTest — иначе линия тонет в толще стены (видна только в проёмах)
     const inset = 55;
     const ix = -(nx || 0) * inset, iz = -(nz || 0) * inset;
@@ -1519,7 +1627,7 @@ export class Viewer {
     const geo = new THREE.BufferGeometry();
     geo.setAttribute('position', new THREE.Float32BufferAttribute([ax, y1, az, bx, y2, bz], 3));
     const mat = new THREE.LineDashedMaterial({
-      color: 0x111111,
+      color,
       dashSize: 36,
       gapSize: 22,
       transparent: true,
@@ -1529,10 +1637,10 @@ export class Viewer {
     });
     const line = new THREE.Line(geo, mat);
     line.computeLineDistances();
-    line.renderOrder = 6;
+    line.renderOrder = moduleGap ? 7 : 6;
     g.add(line);
 
-    const dimId = `d${(this._dimSeq = (this._dimSeq || 0) + 1)}`;
+    const dimId = `${moduleGap ? 'c' : 'd'}${(this._dimSeq = (this._dimSeq || 0) + 1)}`;
     line.userData.dimId = dimId;
 
     const mx = (ax + bx) / 2 - (nx || 0) * 22;
@@ -1545,6 +1653,12 @@ export class Viewer {
     div.title = edit
       ? 'Клик — подсветить · двойной клик — изменить'
       : 'Клик — подсветить размер';
+    if (moduleGap) {
+      const corner = edit.side === 'left' ? 'левого' : 'правого';
+      div.classList.add('dim-module-gap');
+      div.dataset.moduleGap = edit.side;
+      div.title = `От ${corner} угла стены ${wallLabel(this.room, edit.edgeIndex)}, мм · двойной клик — изменить`;
+    }
     div.addEventListener('pointerdown', (e) => {
       e.preventDefault();
       e.stopPropagation();
@@ -1558,12 +1672,13 @@ export class Viewer {
       });
     }
     const lab = new CSS2DObject(div);
+    if (moduleGap) lab.renderOrder = 7;
     lab.position.set(mx, my, mz);
     lab.userData.dimId = dimId;
     g.add(lab);
 
     if (!this._dimPacks) this._dimPacks = new Map();
-    this._dimPacks.set(dimId, { line, mat, lab, div, edit: edit || null });
+    this._dimPacks.set(dimId, { line, mat, lab, div, color, edit: edit || null });
     if (this._selectedDimId === dimId) this._applyDimHighlight(dimId, true);
   }
 
@@ -1590,7 +1705,7 @@ export class Viewer {
     const pack = this._dimPacks?.get(dimId);
     if (!pack) return;
     if (pack.mat) {
-      pack.mat.color.setHex(on ? 0x0d9488 : 0x111111);
+      pack.mat.color.setHex(on ? 0x0d9488 : (pack.color ?? 0x111111));
       pack.mat.opacity = on ? 1 : 0.85;
       pack.mat.dashSize = on ? 48 : 36;
       pack.mat.gapSize = on ? 16 : 22;
@@ -1850,16 +1965,17 @@ export class Viewer {
     this._dimLabel(g, text, (x1 + x2) / 2, (y1 + y2) / 2 + 25, (z1 + z2) / 2);
   }
 
-  /**
-   * Размер модуля как на эскизах eKitchen: линия со стрелками на концах,
-   * число без рамки (только лёгкий ореол для читаемости).
-   */
-  _modDimSeg(g, x1, y1, z1, x2, y2, z2, text, edit = null) {
+  /** Стрелки у границ размера и тонкие выносные линии от габарита модуля. */
+  _modDimSeg(g, a, b, from, to, text, edit) {
+    const { x: x1, y: y1, z: z1 } = a;
+    const { x: x2, y: y2, z: z2 } = b;
     const dx = x2 - x1, dy = y2 - y1, dz = z2 - z1;
     const len = Math.hypot(dx, dy, dz) || 1;
     const ux = dx / len, uy = dy / len, uz = dz / len;
-    const { px, py, pz } = this._dimPerp(dx, dy, dz, len);
-    const alen = Math.min(52, Math.max(18, len * 0.18));
+    const { px, py, pz } = edit.axis === 'h'
+      ? this._dimPerp(dx, dy, dz, len)
+      : { px: 0, py: 1, pz: 0 };
+    const alen = Math.min(52, len * 0.18);
     const aw = alen * 0.42;
     // основная линия + два «крыла» стрелки на каждом конце (остриё наружу)
     const positions = [
@@ -1874,7 +1990,16 @@ export class Viewer {
     g.add(new THREE.LineSegments(geo, new THREE.LineBasicMaterial({
       color: 0x2563eb, depthTest: true, transparent: true, opacity: 0.95,
     })));
-    this._modDimLabel(g, text, (x1 + x2) / 2, (y1 + y2) / 2 + 18, (z1 + z2) / 2, edit);
+
+    const extensionGeo = new THREE.BufferGeometry();
+    extensionGeo.setAttribute('position', new THREE.Float32BufferAttribute([
+      from.x, from.y, from.z, x1, y1, z1,
+      to.x, to.y, to.z, x2, y2, z2,
+    ], 3));
+    g.add(new THREE.LineSegments(extensionGeo, new THREE.LineBasicMaterial({
+      color: 0x2563eb, depthTest: true, transparent: true, opacity: 0.58,
+    })));
+    this._modDimLabel(g, text, (x1 + x2) / 2, (y1 + y2) / 2, (z1 + z2) / 2, edit);
   }
 
   _modDimLabel(g, text, x, y, z, edit = null) {
@@ -1897,6 +2022,7 @@ export class Viewer {
     }
     const lab = new CSS2DObject(div);
     lab.position.set(x, y, z);
+    if (edit?.axis !== 'h') lab.center.set(0.5, 1.18);
     g.add(lab);
     if (!this._dimPacks) this._dimPacks = new Map();
     this._dimPacks.set(dimId, { line: null, mat: null, lab, div, edit: edit || null });
@@ -1992,8 +2118,13 @@ export class Viewer {
       if (!this.room) return;
       const roomLive = this._roomForLiveDims();
       this._rebuildLiveOpeningHole(roomLive);
+      if (this.lineMode && (this.press?.ctorKind === 'obstacle' || this.press?.fixHandle?.kind === 'obstacle')) {
+        this._rebuildCtorLineOverlay();
+      }
       this._rebuildMeasureOverlay(roomLive);
-      this._rebuildModuleDims(this._buildForLiveDims());
+      const buildLive = this._buildForLiveDims();
+      this._rebuildModuleDims(buildLive);
+      this._rebuildModuleWallGaps(buildLive, roomLive);
     });
   }
 
@@ -2207,16 +2338,36 @@ export class Viewer {
     };
   }
 
-  /**
-   * Размеры каждого модуля на сцене (как эскизы eKitchen в режиме линий):
-   * ширина — вдоль фасада сверху, глубина — по боку сверху, высота — вертикаль сбоку.
-   */
+  /** Сравниваем с предыдущим установленным модулем на той же линии и высоте ряда. */
+  _moduleDepthChanged(rows, m, elev, top, depth) {
+    const kind = moduleRow(m);
+    const angle = (+m.rot || 0) * Math.PI / 180;
+    const nx = Math.sin(angle), nz = Math.cos(angle);
+    const x = +m.x, z = +m.z;
+    const row = rows.find((r) => r.kind === kind
+      && Math.abs((x - r.x) * r.nx + (z - r.z) * r.nz) <= 5
+      && nx * r.nx + nz * r.nz >= Math.cos(Math.PI / 360)
+      && Math.min(top, r.top) - Math.max(elev, r.elev) > 0);
+    if (!row) {
+      rows.push({ kind, nx, nz, x, z, elev, top, depth });
+      return true;
+    }
+    const changed = row.depth !== depth;
+    row.depth = depth;
+    return changed;
+  }
+
+  /** Ширина над задней стенкой модуля, глубина над левой боковиной, высота слева. */
   _rebuildModuleDims(build) {
     if (this._dimEdit) return;
     const g = this.moduleDimGroup;
     if (!g) return;
     g.traverse((o) => {
       if (o.isCSS2DObject && o.element?.parentNode) o.element.parentNode.removeChild(o.element);
+      if (o.isLineSegments) {
+        o.geometry.dispose();
+        o.material.dispose();
+      }
     });
     g.clear();
     if (this._dimPacks) {
@@ -2230,13 +2381,9 @@ export class Viewer {
     const showW = flags.w !== false;
     const showD = flags.d !== false;
     const showH = flags.h !== false;
-    if (!showW && !showD && !showH) {
-      g.visible = false;
-      return;
-    }
-    g.visible = (this.layers?.furniture !== false);
+    g.visible = (showW || showD || showH) && this.layers?.furniture !== false;
     const items = build?.items || [];
-    const OFF = 90;
+    const depthRows = [];
     for (const it of items) {
       if (it.virtual || !it.module) continue;
       const m = it.module;
@@ -2246,30 +2393,33 @@ export class Viewer {
       if (W < 1 || H < 1 || D < 1) continue;
       const elev = +m.p?.elev || 0;
       const top = elev + H;
+      const front = D + frontT(m) + 4;
       const pt = (lx, ly, lz) => localToWorld(m, lx, ly, lz);
 
       const mid = m.id;
+      const badge = this.modGroups.get(mid)?.getObjectByName('moduleBadge');
+      if (badge) {
+        badge.element.textContent = showW ? String(it.index) : `${it.index} · ${m.p.width}`;
+        badge.position.set(W / 2, showW || showD ? top - Math.min(70, H / 2) : top + 60, front);
+      }
       if (showW) {
-        // ширина: над передним ребром (lz = D), чуть вперёд и выше
-        const a = pt(0, top + OFF * 0.35, D + OFF);
-        const b = pt(W, top + OFF * 0.35, D + OFF);
-        this._modDimSeg(g, a.x, a.y, a.z, b.x, b.y, b.z, String(W), {
+        const y = top + 150;
+        const back = 4;
+        this._modDimSeg(g, pt(0, y, back), pt(W, y, back), pt(0, top, back), pt(W, top, back), String(W), {
           kind: 'modDim', moduleId: mid, axis: 'w',
         });
       }
-      if (showD) {
-        // глубина: вдоль правого бока (lx = W), сверху
-        const a = pt(W + OFF, top + OFF * 0.35, 0);
-        const b = pt(W + OFF, top + OFF * 0.35, D);
-        this._modDimSeg(g, a.x, a.y, a.z, b.x, b.y, b.z, String(D), {
+      if (showD && this._moduleDepthChanged(depthRows, m, elev, top, D)) {
+        // Отдельный уровень: торец глубины не перекрывает ширину соседнего модуля.
+        const y = top + (showW ? 310 : 150);
+        const x = 4;
+        this._modDimSeg(g, pt(x, y, 0), pt(x, y, D), pt(x, top, 0), pt(x, top, D), String(D), {
           kind: 'modDim', moduleId: mid, axis: 'd',
         });
       }
       if (showH) {
-        // высота: слева у фасада, от низа корпуса до верха
-        const a = pt(-OFF, elev, D + OFF * 0.45);
-        const b = pt(-OFF, top, D + OFF * 0.45);
-        this._modDimSeg(g, a.x, a.y, a.z, b.x, b.y, b.z, String(H), {
+        this._modDimSeg(g, pt(-80, elev, front), pt(-80, top, front),
+          pt(0, elev, front), pt(0, top, front), String(H), {
           kind: 'modDim', moduleId: mid, axis: 'h',
         });
       }
@@ -2721,6 +2871,7 @@ export class Viewer {
     this.fixtures = fixtures;
     for (const grp of this.modGroups.values()) grp.traverse((o) => { if (o.element) o.element.remove(); });
     this.furnGroup.clear();
+    this.countertopGroup.clear();
     this.fixGroup.clear();
     this.modGroups.clear();
     this.doorPivots.clear();
@@ -2741,6 +2892,20 @@ export class Viewer {
       const followers = [];
 
       const lines = this.lineMode;
+      if (isOutlineModule(m)) {
+        const { w, h, d, elev } = moduleLocalSize(m);
+        const geometry = new THREE.BoxGeometry(w, h, d);
+        const material = lines ? this._lineFillMat() : new THREE.MeshStandardMaterial({
+          color: modSel ? 0x4e88b3 : issueMods.has(mid) ? 0xc46f63 : 0x88a8b7,
+          roughness: 0.8,
+        });
+        const mesh = new THREE.Mesh(geometry, material);
+        mesh.position.set(w / 2, elev + h / 2, d / 2);
+        mesh.userData = { moduleId: mid, pick: true };
+        mesh.add(new THREE.LineSegments(new THREE.EdgesGeometry(geometry), lines ? this._lineEdgeMat()
+          : new THREE.LineBasicMaterial({ color: 0x405e6c, transparent: true, opacity: 0.62 })));
+        body.add(mesh);
+      }
       for (const p of it.panels) {
         if (p.role === 'front' && this.frontMode === 'hide' && !lines) continue;
         const box = panelBox(p);
@@ -2759,9 +2924,17 @@ export class Viewer {
           else if (issueMods.has(mid)) { mat.emissive = new THREE.Color(0xff2a2a); mat.emissiveIntensity = 0.3; }
         }
 
-        if (p.role === 'top' && !lines) {
-          const cut = this._countertopWithHoles(p, box, m, fixtures, mat);
-          if (cut) { body.add(cut); continue; }
+        if (it.countertop) {
+          const geometry = this._countertopGeometry(box, m, fixtures);
+          const mesh = new THREE.Mesh(geometry, mat);
+          mesh.name = 'countertop';
+          mesh.castShadow = !lines;
+          mesh.userData = { moduleId: mid, panelKey: p.key, pick: true };
+          const outline = lines ? this._lineEdgeMat()
+            : new THREE.LineBasicMaterial({ color: 0x2b2f36, transparent: true, opacity: 0.4 });
+          mesh.add(new THREE.LineSegments(new THREE.EdgesGeometry(geometry), outline));
+          body.add(mesh);
+          continue;
         }
 
         // Фурнитура (петли Sensys, ножки, навесы) — процедурная модель внутри gab .b3d.
@@ -2780,7 +2953,7 @@ export class Viewer {
             carcassBottom: +m.p.elev || 0,
           });
           if (hw) {
-            if (lines) this._toLineWire(hw);
+            if (lines) this._applyLineMaterials(hw);
             body.add(hw);
             if (p.follow) followers.push({ objs: [hw], follow: p.follow });
             continue;
@@ -2911,10 +3084,11 @@ export class Viewer {
         } else if (e.type === 'rod') {
           mesh = new THREE.Mesh(
             new THREE.CylinderGeometry(12, 12, e.x2 - e.x1, 16),
-            lines ? this._lineWireMat() : mat,
+            lines === 'wire' ? this._lineWireMat() : mat,
           );
           mesh.rotation.z = Math.PI / 2;
           mesh.position.set((e.x1 + e.x2) / 2, e.y, e.z);
+          if (lines === 'visible') this._applyLineMaterials(mesh);
         }
         if (mesh) body.add(mesh);
       }
@@ -2924,11 +3098,13 @@ export class Viewer {
         div.className = 'mlabel' + (modSel ? ' sel' : '') + (issueMods.has(mid) ? ' err' : '');
         div.textContent = `${it.index} · ${m.p.width}`;
         const lab = new CSS2DObject(div);
+        lab.name = 'moduleBadge';
+        lab.visible = this.room?.showModuleNumbers !== false;
         lab.position.set(m.p.width / 2, (+m.p.elev || 0) + +m.p.height + 60, +m.p.depth);
         root.add(lab);
       }
 
-      this.furnGroup.add(root);
+      (it.countertop ? this.countertopGroup : this.furnGroup).add(root);
       this.modGroups.set(mid, root);
     }
 
@@ -2942,7 +3118,7 @@ export class Viewer {
       mesh.userData = { ...(mesh.userData || {}), fixtureKind: fk, fixtureId: f.id };
       mesh.traverse((o) => { if (o.isMesh) o.userData = { ...o.userData, fixtureKind: fk, fixtureId: f.id }; });
       if (this.lineMode) {
-        this._toLineWire(mesh);
+        this._applyLineMaterials(mesh);
       } else if (sel.fixtureId === f.id) {
         mesh.traverse((o) => {
           if (o.isMesh && o.material) {
@@ -2967,6 +3143,7 @@ export class Viewer {
     this._rebuildFixtureHandles();
     this._rebuildCtorLineOverlay();
     this._rebuildModuleDims(build);
+    this._rebuildModuleWallGaps(build);
   }
 
   /**
@@ -2975,10 +3152,15 @@ export class Viewer {
    */
   _rebuildFixtureHandles(live = false) {
     if (this._fixHandleDrag && !live) return;
+    for (const handle of this.fixHandleGroup.children) {
+      if (handle.userData.fixHandle?.kind !== 'countertop') continue;
+      handle.geometry.dispose();
+      handle.material.dispose();
+    }
     this.fixHandleGroup.clear();
     this._gizmoOrigin = null;
     this._gizmoRingR = null;
-    if (this.lineMode) return;
+    if (this.lineMode && !this.sel?.moduleId?.startsWith('__top_')) return;
 
     let target = null; // { kind, id, w,d,h, origin, rotX,rotY,rotZ, scaleMode, fullRot }
     if (this.sel?.fixtureId) {
@@ -3009,6 +3191,7 @@ export class Viewer {
         rotZ: +pose.rz || 0,
         scaleMode: def.kind === 'pipe' ? 'pipe' : 'box',
         fullRot: true,
+        wallMounted: !!f.wallMount,
         compactHint: def.kind === 'socket' || def.kind === 'vent',
       };
     } else if (this.sel?.obstacleId) {
@@ -3071,9 +3254,15 @@ export class Viewer {
         const eul = new THREE.Euler().setFromQuaternion(wr.getWorldQuaternion(new THREE.Quaternion()), 'YXZ');
         target.rotY = (eul.y * 180) / Math.PI;
       }
-    } else if (this.sel?.moduleId && !String(this.sel.moduleId).startsWith('__top')) {
+    } else if (this.sel?.moduleId) {
       const id = this.sel.moduleId;
-      const m = (this.build?.items || []).find((q) => q.module?.id === id)?.module;
+      const it = this.build?.items.find((q) => q.module?.id === id);
+      if (it?.countertop) {
+        this._countertopHandles(it.countertop, live);
+        return;
+      }
+      if (this.layers.furniture === false) return;
+      const m = it?.module;
       if (!m?.p) return;
       const livePose = live ? this._fixGizmoLive : null;
       const w = +(livePose?.w ?? m.p.width) || 600;
@@ -3181,22 +3370,22 @@ export class Viewer {
 
     tag(this._gizmoArrow(origin, xAxis, 0xe11d48, arrowLen, compact), 'moveX');
     tag(this._gizmoArrow(origin, yAxis, 0x16a34a, arrowLen, compact), 'moveY');
-    tag(this._gizmoArrow(origin, zAxis, 0x2563eb, arrowLen * 0.85, compact), 'moveZ');
+    if (!target.wallMounted) tag(this._gizmoArrow(origin, zAxis, 0x2563eb, arrowLen * 0.85, compact), 'moveZ');
 
     const hub = new THREE.Mesh(
       new THREE.OctahedronGeometry(hubR, 0),
       new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.95 }),
     );
     hub.position.copy(origin);
-    tag(hub, 'moveXZ');
+    tag(hub, target.wallMounted ? 'moveX' : 'moveXZ');
 
     if (target.moveOnly || target.scaleMode === 'none') return;
 
-    if (target.fullRot) {
+    if (!target.wallMounted && target.fullRot) {
       tag(this._gizmoRotRing(origin, ringR, 0xf87171, xAxis, tube), 'rotX');
       tag(this._gizmoRotRing(origin, ringR, 0xf59e0b, yAxis, tube), 'rotY');
       tag(this._gizmoRotRing(origin, ringR, 0x60a5fa, zAxis, tube), 'rotZ');
-    } else {
+    } else if (!target.wallMounted) {
       tag(this._gizmoRotRing(origin, ringR, 0xf59e0b, yAxis, tube), 'rotY');
     }
 
@@ -3215,6 +3404,25 @@ export class Viewer {
     } else {
       cube('w', 0x3b82f6, origin.clone().add(xAxis.clone().multiplyScalar(w / 2 + (compact ? 10 : 18))));
       cube('d', 0xa855f7, origin.clone().add(zAxis.clone().multiplyScalar(d / 2 + (compact ? 12 : 24))));
+    }
+  }
+
+  _countertopHandles(top, live) {
+    const pose = live ? { ...top, ...this._fixGizmoLive } : top;
+    const { id, width, depth, elev, thickness } = pose;
+    for (const [axis, x, z] of [
+      ['topLeft', -20, depth / 2], ['topRight', width + 20, depth / 2],
+      ['topBack', width / 2, -20], ['topFront', width / 2, depth + 20],
+    ]) {
+      const mesh = new THREE.Mesh(new THREE.BoxGeometry(28, 28, 28), new THREE.MeshBasicMaterial({
+        color: axis === 'topLeft' || axis === 'topRight' ? 0x2563eb : 0x0d9488,
+        depthTest: false, depthWrite: false,
+      }));
+      const point = localToWorld(pose, x, elev + thickness, z);
+      mesh.position.set(point.x, point.y, point.z);
+      mesh.renderOrder = 1000;
+      mesh.userData = { fixHandle: { id, axis, kind: 'countertop' }, pick: true };
+      this.fixHandleGroup.add(mesh);
     }
   }
 
@@ -3367,7 +3575,7 @@ export class Viewer {
     const cLive = fixtureCenter(live, live);
     const mesh = this.fixMeshes.get(id);
     if (mesh) {
-      mesh.position.set(cLive.x, cLive.y, cLive.z);
+      mesh.position.set(cLive.x, live.kind === 'userobj' ? +live.elev : cLive.y, cLive.z);
       mesh.rotation.order = 'YXZ';
       mesh.rotation.x = ((+live.rx || 0) * Math.PI) / 180;
       mesh.rotation.y = ((+live.rot || 0) * Math.PI) / 180;
@@ -3499,37 +3707,57 @@ export class Viewer {
     return new THREE.Plane().setFromNormalAndCoplanarPoint(n, at);
   }
 
-  // Столешница с вырезами под мойки, лежащие на ней. Столешница всегда без поворота (rot = 0).
-  _countertopWithHoles(p, box, root, fixtures, mat) {
+  // Вырезы строятся в локальных координатах столешницы.
+  _countertopGeometry(box, root, fixtures) {
     const holes = [];
     for (const f of fixtures) {
       const def = FIXTURE_CATALOG[f.type];
-      if (def?.kind !== 'sink') continue;
+      const hob = f.type === 'hob_60';
+      if (!hob && def?.kind !== 'sink') continue;
       if (Math.abs(+f.elev - box.y2) > 5) continue;
-      const lx = +f.x - +root.x, lz = +f.z - +root.z;
-      const rot = ((+f.rot || 0) % 180 + 180) % 180;
-      const [w, d] = rot === 90 ? [def.d, def.w] : [def.w, def.d];
-      const hw = w / 2 - SINK_RIM, hd = d / 2 - SINK_RIM;
-      if (lx - hw < box.x1 || lx + hw > box.x2 || lz - hd < box.z1 || lz + hd > box.z2) continue;
-      holes.push([lx - hw, lz - hd, lx + hw, lz + hd]);
-    }
-    if (!holes.length) return null;
-    const shape = new THREE.Shape();
-    shape.moveTo(box.x1, box.z1); shape.lineTo(box.x2, box.z1); shape.lineTo(box.x2, box.z2); shape.lineTo(box.x1, box.z2); shape.closePath();
-    for (const [x1, z1, x2, z2] of holes) {
-      const h = new THREE.Path();
-      h.moveTo(x1, z1); h.lineTo(x1, z2); h.lineTo(x2, z2); h.lineTo(x2, z1); h.closePath();
-      shape.holes.push(h);
+      const { w, d } = fixtureDims(f);
+      const hw = w / 2 - (hob ? 11 : SINK_RIM), hd = d / 2 - (hob ? 11 : SINK_RIM);
+      if (hw <= 0 || hd <= 0) continue;
+      const zCenter = hob ? d / 2 : 0;
+      const corners = [[-hw, -hd], [-hw, hd], [hw, hd], [hw, -hd]].map(([x, z]) => {
+        const world = localToWorld(f, x, 0, z + zCenter);
+        const { lx, lz } = worldToLocal(root, world.x, world.z);
+        return [lx, lz];
+      });
+      if (!corners.every(([x, z]) => x > box.x1 && x < box.x2 && z > box.z1 && z < box.z2)) continue;
+      holes.push(corners);
     }
     const t = box.y2 - box.y1;
-    const geo = new THREE.ExtrudeGeometry(shape, { depth: t, bevelEnabled: false });
-    const mesh = new THREE.Mesh(geo, mat);
-    // Поворот на +90° вокруг X кладёт контур (x, z) в плоскость XZ, выдавливание уходит вниз
-    mesh.rotation.x = Math.PI / 2;
-    mesh.position.y = box.y2;
-    mesh.castShadow = true;
-    mesh.userData = { moduleId: root.id, panelKey: p.key, pick: true };
-    return mesh;
+    if (!holes.length) {
+      return new THREE.BoxGeometry(box.x2 - box.x1, t, box.z2 - box.z1)
+        .translate((box.x1 + box.x2) / 2, (box.y1 + box.y2) / 2, (box.z1 + box.z2) / 2);
+    }
+    const shape = new THREE.Shape();
+    shape.moveTo(box.x1, box.z1); shape.lineTo(box.x2, box.z1); shape.lineTo(box.x2, box.z2); shape.lineTo(box.x1, box.z2); shape.closePath();
+    for (const [first, ...rest] of holes) {
+      const h = new THREE.Path();
+      h.moveTo(...first);
+      for (const corner of rest) h.lineTo(...corner);
+      h.closePath();
+      shape.holes.push(h);
+    }
+    return new THREE.ExtrudeGeometry(shape, { depth: t, bevelEnabled: false })
+      .rotateX(Math.PI / 2).translate(0, box.y2, 0);
+  }
+
+  _resizeCountertopPreview(id, base, patch) {
+    const group = this.modGroups.get(id);
+    const mesh = group?.getObjectByName('countertop');
+    if (!mesh) return;
+    const top = { ...base, ...patch };
+    const box = { x1: 0, x2: top.width, z1: 0, z2: top.depth, y1: top.elev, y2: top.elev + top.thickness };
+    const geometry = this._countertopGeometry(box, top, this.fixtures);
+    const outline = mesh.children[0];
+    mesh.geometry.dispose();
+    outline.geometry.dispose();
+    mesh.geometry = geometry;
+    outline.geometry = new THREE.EdgesGeometry(geometry);
+    group.position.set(top.x, 0, top.z);
   }
 
   _applyDoorPose(key) {
@@ -3856,9 +4084,19 @@ export class Viewer {
   _hitFurniture(e) {
     this.ray.setFromCamera(this._ndc(e), this.camera);
     const meshes = [];
-    this.furnGroup.traverse((o) => { if (o.userData?.pick && o.isMesh) meshes.push(o); });
-    this.fixGroup.traverse((o) => { if (o.userData?.pick || o.parent?.userData?.fixtureId) meshes.push(o); });
-    return this.ray.intersectObjects(meshes, true)[0] || null;
+    for (const group of [this.furnGroup, this.countertopGroup]) {
+      group.traverseVisible((o) => { if (o.isMesh && o.userData?.pick) meshes.push(o); });
+    }
+    this.fixGroup.traverseVisible((o) => { if (o.isMesh) meshes.push(o); });
+    return this.ray.intersectObjects(meshes, false)[0] || null;
+  }
+
+  _hitSceneObject(e) {
+    const hit = this._hitFurniture(e);
+    const ctorHit = this._hitCtor(e);
+    return ctorHit && (!hit || ctorHit.distance < hit.distance)
+      ? { hit: null, ctorHit }
+      : { hit, ctorHit: null };
   }
 
   // Скрытые стены не должны перехватывать клик: проверяем видимость всей цепочки родителей
@@ -3876,20 +4114,115 @@ export class Viewer {
     return null;
   }
 
+  _hitPlacementWall(e) {
+    this.ray.setFromCamera(this._ndc(e), this.camera);
+    // В линиях стены не рисуются, но их внутренние поверхности остаются доступны.
+    const walls = this.wallMeshes.filter((m) => this.lineMode || this._visible(m));
+    const dir = this.ray.ray.direction;
+    const hit = this.ray.intersectObjects(walls, true).find(({ object }) => {
+      const { nx, nz, edgeIndex } = object.userData;
+      return edgeIndex != null && dir.x * nx + dir.z * nz > 1e-6;
+    });
+    if (!hit) return null;
+    const { nx, nz, wall, edgeIndex, letter } = hit.object.userData;
+    return { kind: 'wall', point: hit.point, nx, nz, wall, edgeIndex, letter };
+  }
+
+  _surfacePlacementAt(e, altHeld = e.altKey) {
+    const data = this.surfacePlacement;
+    const kind = data.surface;
+    let hit;
+    if (kind === 'wall') {
+      hit = this._hitPlacementWall(e);
+    } else {
+      this.ray.setFromCamera(this._ndc(e), this.camera);
+      // Потолок выбираем по месту на полу под ним, в том числе в виде сверху.
+      const point = this.ray.ray.intersectPlane(new THREE.Plane(new THREE.Vector3(0, 1, 0), 0), new THREE.Vector3());
+      if (point) hit = { kind, point };
+      if (hit && data.newObject && kind === 'free' && data.onWorktop) {
+        const surface = this._hitForFixture(e, 'userobj');
+        if (surface?.moduleId) hit = { kind, point: surface.point, worktop: true };
+      }
+    }
+    const size = hit?.worktop ? { ...data, bottom: Math.max(0, hit.point.y) } : data;
+    if (altHeld && data.newObject && kind === 'free' && data.kind !== 'countertop') {
+      const wall = this._hitPlacementWall(e);
+      const origin = this.ray.ray.origin;
+      const point = wall && (!hit || wall.point.distanceToSquared(origin) < hit.point.distanceToSquared(origin))
+        ? wall.point : hit?.point;
+      const snap = point && nearbyWallPose(this.room, size, point, this.placeRot);
+      if (snap) return snap;
+    }
+    const pose = hit && surfacePose(this.room, size, hit, this.placeRot, data.side);
+    this.h.onSurfacePlacementHint?.(pose && hit.letter ? `Стена ${hit.letter}` : hit && !pose ? 'Объект не помещается на выбранной поверхности' : '');
+    return pose && { ...pose, target: hit };
+  }
+
+  _showWallSnap(mesh) {
+    if (mesh === this.wallSnapTint?.mesh) return;
+    for (const { object, original, tinted } of this.wallSnapTint?.parts || []) {
+      object.material = original;
+      for (const material of tinted) material.dispose();
+    }
+    this.wallSnapTint = null;
+    if (!mesh) return;
+    const parts = [];
+    mesh.traverse((object) => {
+      if (!object.isMesh || !object.material) return;
+      const original = object.material;
+      const tinted = (Array.isArray(original) ? original : [original]).map((material) => {
+        const clone = material.clone();
+        if (clone.emissive) {
+          clone.emissive.setHex(0x0d9488);
+          clone.emissiveIntensity = 0.8;
+        } else {
+          clone.color?.setHex(0x66c7b9);
+          if (clone.transparent) clone.opacity = Math.max(0.65, clone.opacity);
+        }
+        return clone;
+      });
+      object.material = Array.isArray(original) ? tinted : tinted[0];
+      parts.push({ object, original, tinted });
+    });
+    this.wallSnapTint = { mesh, parts };
+  }
+
+  _snapDraggedObject(base, patch, mesh, isObstacle, altHeld) {
+    const { w, h, d } = base;
+    const wallCenter = !isObstacle && base.place === 'wall' ? h / 2 : 0;
+    const x = patch.x ?? base.x, z = patch.z ?? base.z;
+    const point = isObstacle ? { x: x + w / 2, z: z + d / 2 } : { x, z };
+    const bottom = isObstacle ? base.y0 : base.elev - wallCenter;
+    const snap = altHeld && (patch.x != null || patch.z != null)
+      ? nearbyWallPose(this.room, { w, h, d, bottom }, point, base.rot)
+      : null;
+    this._showWallSnap(snap ? mesh : null);
+    if (!snap) return patch;
+    return isObstacle
+      ? { ...patch, x: snap.x - w / 2, z: snap.z - d / 2, rot: snap.rot }
+      : { ...patch, x: snap.x, z: snap.z, rot: snap.rot, rx: 0, rz: 0 };
+  }
+
   // Для объектов: сначала мебель (столешница, корпус), потом пол/стены.
   // Настенные коммуникации (розетки/решётки) — сразу стена, без привязки к модулю.
-  _hitForFixture(e) {
+  _hitForFixture(e, type = this.placeFixture) {
     this.ray.setFromCamera(this._ndc(e), this.camera);
-    const def = this.placeFixture ? FIXTURE_CATALOG[this.placeFixture] : null;
-    const wallOnly = def && (def.kind === 'socket' || def.kind === 'vent' || def.kind === 'pipe');
-    if (!wallOnly) {
+    const def = FIXTURE_CATALOG[type];
+    if (def?.kind === 'socket' || def?.kind === 'vent' || (def?.kind === 'pipe' && def.place === 'wall')) {
+      return this._hitPlacementWall(e);
+    }
+    const floorOnly = def?.kind === 'pipe' && def.place === 'floor';
+    if (!floorOnly) {
       const meshes = [];
-      this.furnGroup.traverse((o) => { if (o.userData?.pick && o.isMesh) meshes.push(o); });
+      for (const group of [this.furnGroup, this.countertopGroup]) {
+        group.traverseVisible((o) => { if (o.userData?.pick && o.isMesh) meshes.push(o); });
+      }
       const f = this.ray.intersectObjects(meshes, false)[0];
       if (f && f.object.userData?.moduleId) return { point: f.point, moduleId: f.object.userData.moduleId, wall: null };
     }
     const p = this._hitPlane(e);
     if (!p) return null;
+    if (floorOnly && p.object?.userData?.plane !== 'floor') return null;
     const ud = p.object?.userData || {};
     // собрать wall/edgeIndex/nx по цепочке родителей (у меша-ребёнка nx мог не быть)
     let o = p.object;
@@ -3961,7 +4294,7 @@ export class Viewer {
     this._dockHotId = null;
     this._dockHotSock = null;
     this._dockGhostKey = null;
-    if (!this._dockActive() || this.mode !== 'select') return;
+    if (this.layers.furniture === false || !this._dockActive() || this.mode !== 'select') return;
     const moverId = this.sel.moduleId || this.press?.moduleId || null;
     const socks = this.h.dockSockets?.(moverId) || [];
     for (const s of socks) {
@@ -4091,7 +4424,7 @@ export class Viewer {
       this.controls.enabled = false;
       return;
     }
-    if (this.mode === 'place' || this.mode === 'placeFixture' || this.mode === 'placeCtor') {
+    if (this.mode.startsWith('place')) {
       if (e.button !== 0) return;
       this.press = { x: e.clientX, y: e.clientY, placing: true };
       return;
@@ -4131,8 +4464,12 @@ export class Viewer {
       return;
     }
 
-    // CAD-gizmo: коммуникации / объекты / конструкции
-    const fh = this._hitFixHandle(e);
+    // Alt на корпусе выбранного объекта начинает перенос, в том числе под кольцом гизмо.
+    const sceneHit = e.altKey ? this._hitSceneObject(e) : null;
+    const objId = this._fixtureRoot(sceneHit?.hit?.object)?.userData.fixtureId;
+    const altOnBody = (sceneHit?.ctorHit?.ctorKind === 'obstacle' && sceneHit.ctorHit.ctorId === this.sel.obstacleId)
+      || (objId && objId === this.sel.fixtureId && this._fixtureById.get(objId)?.type === 'userobj');
+    const fh = altOnBody ? null : this._hitFixHandle(e);
     if (fh?.object?.userData?.fixHandle) {
       const info = { ...fh.object.userData.fixHandle };
       const gizmoKind = info.kind || 'fixture';
@@ -4149,7 +4486,7 @@ export class Viewer {
           fixBase = {
             x: +f.x, z: +f.z, elev: +f.elev || 0,
             rot: rotY, rx: rotX, rz: rotZ,
-            w: dims.w, d: dims.d, h: dims.h,
+            w: dims.w, d: dims.d, h: dims.h, type: f.type, place: f.place,
             kind: c0.kind,
           };
         }
@@ -4187,6 +4524,13 @@ export class Viewer {
             const eul = new THREE.Euler().setFromQuaternion(wr.getWorldQuaternion(new THREE.Quaternion()), 'YXZ');
             rotY = (eul.y * 180) / Math.PI;
           }
+        }
+      } else if (gizmoKind === 'countertop') {
+        const top = this.build?.items.find((it) => it.module.id === info.id)?.countertop;
+        if (top) {
+          origin = new THREE.Vector3(top.x, top.elev + top.thickness, top.z);
+          rotY = top.rot;
+          fixBase = { ...top };
         }
       } else if (gizmoKind === 'module') {
         const m = (this.build?.items || []).find((q) => q.module?.id === info.id)?.module;
@@ -4249,6 +4593,7 @@ export class Viewer {
           rotAxisWorld: rotAxisWorld?.clone?.() || null,
           fixBase,
         };
+        if (gizmoKind === 'module') this._rebuildModuleWallGaps();
         e.preventDefault();
         return;
       }
@@ -4285,18 +4630,18 @@ export class Viewer {
       }
     }
 
-    const hit = this._hitFurniture(e);
-    const openHit = this._openableFromObject(hit?.object) || this._findOpenable(e);
+    const { hit, ctorHit } = sceneHit || this._hitSceneObject(e);
+    const isTop = hit?.object?.userData.moduleId?.startsWith('__top_');
+    const fix = this._fixtureRoot(hit?.object);
+    const openHit = isTop || ctorHit || fix ? null : this._openableFromObject(hit?.object) || this._findOpenable(e);
     // По фасаду — выбор/открытие, без drag (кроме Shift+drag для сдвига)
     if (openHit && !e.shiftKey) {
       this.press = { x: e.clientX, y: e.clientY, hit, dragging: false, openHit, noDrag: true };
       return;
     }
-    this.press = { x: e.clientX, y: e.clientY, hit, dragging: false };
+    this.press = { x: e.clientX, y: e.clientY, hit, ctorHit, dragging: false };
     const ud = hit?.object.userData || {};
     const mid = ud.moduleId || hit?.object.parent?.userData?.moduleId;
-    const fix = this._fixtureRoot(hit?.object);
-    const ctorHit = (!mid && !fix) ? this._hitCtor(e) : null;
 
     // Перемещение: Shift+drag по любому модулю ИЛИ drag уже выбранного (как манипулятор eKitchen)
     const canDrag = mid && mid !== '__top' && !String(mid).startsWith('__top')
@@ -4314,6 +4659,7 @@ export class Viewer {
       this.press.moduleId = mid;
       this.press.axisLock = !!e.shiftKey; // Shift = ортогональ вдоль ряда (ось стены)
       if (this._dockActive()) this._rebuildDocks();
+      this._rebuildModuleWallGaps();
       e.preventDefault();
     } else if (fix && fix.userData.fixtureId === this.sel.fixtureId) {
       const f = this._fixtureById.get(fix.userData.fixtureId);
@@ -4324,7 +4670,7 @@ export class Viewer {
       const vert = !!e.shiftKey;
       const plane = vert
         ? this._cameraVerticalPlane(new THREE.Vector3(c0?.x ?? +f.x, c0?.y ?? elev, c0?.z ?? +f.z))
-        : new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
+        : new THREE.Plane(new THREE.Vector3(0, 1, 0), f?.type === 'userobj' ? -hit.point.y : 0);
       const start = this._hitDragPlane(e, plane);
       if (!start) return;
       this.controls.enabled = false;
@@ -4337,7 +4683,7 @@ export class Viewer {
       this.press.fixBase = f && dims
         ? {
           x: +f.x, z: +f.z, elev, rot: +f.rot || 0, rx: +f.rx || 0, rz: +f.rz || 0,
-          w: dims.w, d: dims.d, h: dims.h, kind: FIXTURE_CATALOG[f.type]?.kind,
+          w: dims.w, d: dims.d, h: dims.h, type: f.type, place: f.place, kind: FIXTURE_CATALOG[f.type]?.kind,
         }
         : null;
       e.preventDefault();
@@ -4345,7 +4691,7 @@ export class Viewer {
       (ctorHit.ctorKind === 'obstacle' && (e.shiftKey || ctorHit.ctorId === this.sel.obstacleId))
       || (ctorHit.ctorKind === 'opening' && (e.shiftKey || ctorHit.ctorId === this.sel.openingId))
     )) {
-      const plane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
+      const plane = new THREE.Plane(new THREE.Vector3(0, 1, 0), ctorHit.ctorKind === 'obstacle' ? -ctorHit.point.y : 0);
       const start = this._hitDragPlane(e, plane);
       if (!start) return;
       this.sel = {
@@ -4370,9 +4716,10 @@ export class Viewer {
     }
   }
 
-  _move(e) {
-    if (this.mode === 'place' || this.mode === 'placeFixture' || this.mode === 'placeCtor') {
-      this._updateGhost(e);
+  _move(e, altHeld = e.altKey) {
+    this.lastScenePointer = e;
+    if (this.mode.startsWith('place')) {
+      this._updateGhost(e, altHeld);
       return;
     }
     if (this.walkLook) {
@@ -4471,6 +4818,24 @@ export class Viewer {
       const m0 = new THREE.Matrix4().makeRotationFromEuler(eul0);
       const xAxis = new THREE.Vector3(1, 0, 0).applyMatrix4(m0).normalize();
       const zAxis = new THREE.Vector3(0, 0, 1).applyMatrix4(m0).normalize();
+      if (gk === 'countertop') {
+        const alongWidth = axis === 'topLeft' || axis === 'topRight';
+        const atStart = axis === 'topLeft' || axis === 'topBack';
+        const field = alongWidth ? 'width' : 'depth';
+        const direction = alongWidth ? xAxis : zAxis;
+        const delta = pt.clone().sub(pr.start).dot(direction);
+        patch[field] = Math.max(50, Math.round(base[field] + (atStart ? -delta : delta)));
+        if (pr.newFix?.[field] === patch[field]) return;
+        const shift = atStart ? base[field] - patch[field] : 0;
+        patch.x = base.x + direction.x * shift;
+        patch.z = base.z + direction.z * shift;
+        pr.newFix = patch;
+        this._fixGizmoLive = patch;
+        this._resizeCountertopPreview(pr.fixHandle.id, base, patch);
+        this.h.onDraggingCountertop?.(patch);
+        this._rebuildFixtureHandles(true);
+        return;
+      }
       if (gk === 'obstacle') {
         const cx0 = +base.x + (+base.w || 0) / 2;
         const cz0 = +base.z + (+base.d || 0) / 2;
@@ -4516,8 +4881,8 @@ export class Viewer {
           patch.d = nd;
           patch.z = Math.round((cz0 - nd / 2) / 10) * 10;
         }
-        pr.newFix = { ...patch };
-        this._applyObstacleLive(pr.fixHandle.id, base, patch, axis);
+        pr.newFix = this._snapDraggedObject(base, patch, this.ctorObstacleMeshes.get(pr.fixHandle.id), true, altHeld);
+        this._applyObstacleLive(pr.fixHandle.id, base, pr.newFix, axis);
         return;
       }
       if (gk === 'opening') {
@@ -4667,8 +5032,10 @@ export class Viewer {
         const t = (pt.x - (+base.x || 0)) * zAxis.x + (pt.z - (+base.z || 0)) * zAxis.z;
         patch.d = Math.max(4, Math.round(Math.max(0, Math.abs(t) - 24) / 2) * 2);
       }
-      pr.newFix = { ...patch };
-      this._applyFixtureLive(pr.fixHandle.id, base, patch, axis);
+      pr.newFix = base.kind === 'userobj'
+        ? this._snapDraggedObject(base, patch, this.fixMeshes.get(pr.fixHandle.id), false, altHeld)
+        : patch;
+      this._applyFixtureLive(pr.fixHandle.id, base, pr.newFix, axis);
       return;
     }
     if (pr.fixtureId && pr.fixBase) {
@@ -4683,9 +5050,11 @@ export class Viewer {
         const nz = Math.round((base.z + (pt.z - pr.start.z)) / 10) * 10;
         patch = { x: nx, z: nz };
       }
-      pr.newFix = patch;
+      pr.newFix = base.kind === 'userobj'
+        ? this._snapDraggedObject(base, patch, this.fixMeshes.get(pr.fixtureId), false, altHeld)
+        : patch;
       // gizmo едет вместе с предметом
-      this._applyFixtureLive(pr.fixtureId, base, patch, null);
+      this._applyFixtureLive(pr.fixtureId, base, pr.newFix, null);
       return;
     }
     if (pr.moduleId) {
@@ -4750,12 +5119,13 @@ export class Viewer {
       const base = pr.ctorBase || {};
       const nx = Math.round((+base.x + (pt.x - pr.start.x)) / 10) * 10;
       const nz = Math.round((+base.z + (pt.z - pr.start.z)) / 10) * 10;
-      pr.newCtor = { x: nx, z: nz };
       const mesh = this.ctorObstacleMeshes.get(pr.ctorId);
+      pr.newCtor = this._snapDraggedObject({ ...base, h: base.y1 - base.y0 }, { x: nx, z: nz }, mesh, true, altHeld);
       if (mesh) {
         const w = +base.w || 400, d = +base.d || 400;
         const y0 = +base.y0 || 0, y1 = +base.y1 || 2700;
-        mesh.position.set(nx + w / 2, y0 + Math.max(10, y1 - y0) / 2, nz + d / 2);
+        mesh.position.set(pr.newCtor.x + w / 2, y0 + Math.max(10, y1 - y0) / 2, pr.newCtor.z + d / 2);
+        mesh.rotation.y = (pr.newCtor.rot ?? (+base.rot || 0)) * Math.PI / 180;
       }
       this.h.onDraggingCtor?.('obstacle', pr.ctorId, pr.newCtor);
       this._scheduleLiveDims();
@@ -4807,6 +5177,7 @@ export class Viewer {
     this.walkLook = null;
     const pr = this.press;
     this.press = null;
+    this._showWallSnap(null);
     this.controls.enabled = this.navMode !== 'walk';
     try { this.renderer.domElement.releasePointerCapture?.(e.pointerId); } catch (_) { /* */ }
     if (!pr) return;
@@ -4836,35 +5207,18 @@ export class Viewer {
         if (!hit) return;
         this.h.onPlace?.(hit.point.x, hit.point.z, hit.object.userData.wall || null, hit.point.y, this.placeRot,
           hit.object.userData.edgeIndex ?? null);
+      } else if (this.mode === 'placeSurface') {
+        const pose = this._surfacePlacementAt(e);
+        if (pose) this.h.onPlaceSurface?.(this.surfacePlacement, pose);
       } else if (this.mode === 'placeCtor') {
         const ctor = this.placeCtor;
         if (!ctor) return;
-        if (ctor.kind === 'opening') {
-          const hit = this._hitRoomPart(e) || (() => {
-            const p = this._hitPlane(e);
-            if (!p || p.object?.userData?.plane !== 'wall') return null;
-            return {
-              kind: 'wall',
-              edgeIndex: p.object.userData.edgeIndex ?? 0,
-              letter: p.object.userData.letter,
-              wall: p.object.userData.wall,
-              point: p.point.clone(),
-              y: p.point.y,
-            };
-          })();
-          if (!hit || hit.kind !== 'wall') {
-            this.h.onPlaceCtorHint?.('Кликните по стене, чтобы поставить проём');
-            return;
-          }
-          this.h.onPlaceCtor?.(ctor, hit, this.placeRot);
-        } else {
-          const hit = this._hitPlane(e);
-          if (!hit || hit.object?.userData?.plane !== 'floor') {
-            this.h.onPlaceCtorHint?.('Кликните по полу, чтобы поставить конструкцию');
-            return;
-          }
-          this.h.onPlaceCtor?.(ctor, { kind: 'floor', point: hit.point.clone() }, this.placeRot);
+        const hit = this._hitPlacementWall(e);
+        if (!hit) {
+          this.h.onPlaceCtorHint?.('Кликните по стене, чтобы поставить проём');
+          return;
         }
+        this.h.onPlaceCtor?.(ctor, hit);
       } else {
         const hit = this._hitForFixture(e);
         if (hit) this.h.onPlaceFixture?.(hit, this.placeRot);
@@ -4886,6 +5240,7 @@ export class Viewer {
         const gk = pr.fixHandle.kind || 'fixture';
         if (gk === 'obstacle') this.h.onPatchObstacle?.(pr.fixHandle.id, pr.newFix);
         else if (gk === 'opening') this.h.onPatchOpening?.(pr.fixHandle.id, pr.newFix);
+        else if (gk === 'countertop') this.h.onPatchCountertop?.(pr.fixHandle.id, pr.newFix);
         else if (gk === 'module') this.h.onPatchModule?.(pr.fixHandle.id, pr.newFix);
         else this.h.onResizeFixture?.(pr.fixHandle.id, pr.newFix);
         this._lastTap = null;
@@ -4901,7 +5256,7 @@ export class Viewer {
         else this.h.onMove?.(pr.moduleId, pr.newPos.x, pr.newPos.z);
       }
       if (pr.ctorKind === 'obstacle' && pr.ctorId && pr.newCtor) {
-        this.h.onMoveObstacle?.(pr.ctorId, pr.newCtor.x, pr.newCtor.z);
+        this.h.onPatchObstacle?.(pr.ctorId, pr.newCtor);
       }
       if (pr.ctorKind === 'opening' && pr.ctorId && pr.newCtor) {
         this.h.onMoveOpening?.(pr.ctorId, pr.newCtor.offset, pr.newCtor.sill);
@@ -4925,7 +5280,9 @@ export class Viewer {
     }
     if (Math.hypot(e.clientX - pr.x, e.clientY - pr.y) > 4) return;
 
-    const openHit = pr.openHit || this._findOpenable(e);
+    const isTop = pr.hit?.object?.userData.moduleId?.startsWith('__top_');
+    const fix = pr.hit ? this._fixtureRoot(pr.hit.object) : null;
+    const openHit = isTop || pr.ctorHit || fix ? null : pr.openHit || this._findOpenable(e);
     const now = performance.now();
     const tap = this._lastTap;
     // Второй клик по тому же фасаду / модулю > открыть (окно 500 мс)
@@ -4940,7 +5297,6 @@ export class Viewer {
     if (openHit) this._lastTap = { t: now, x: e.clientX, y: e.clientY, ...openHit };
     else this._lastTap = { t: now, x: e.clientX, y: e.clientY, moduleId: null, panelKey: null };
 
-    const fix = pr.hit ? this._fixtureRoot(pr.hit.object) : null;
     if (fix) {
       this.h.onPick?.(null, null, fix.userData.fixtureId);
       return;
@@ -4948,7 +5304,7 @@ export class Viewer {
     const ud = pr.hit?.object.userData || {};
     const mid = ud.moduleId || openHit?.moduleId || null;
     if (!mid) {
-      const ctorHit = this._hitCtor(e);
+      const ctorHit = pr.ctorHit || this._hitCtor(e);
       if (ctorHit?.ctorId) {
         this.setRoomSelection(null);
         this.setPropFocus(null);
@@ -4986,7 +5342,7 @@ export class Viewer {
   _findOpenable(e) {
     this.ray.setFromCamera(this._ndc(e), this.camera);
     const meshes = [];
-    this.furnGroup.traverse((o) => { if (o.userData?.pick && o.isMesh) meshes.push(o); });
+    this.furnGroup.traverseVisible((o) => { if (o.userData?.pick && o.isMesh) meshes.push(o); });
     const hits = this.ray.intersectObjects(meshes, true);
     for (const hit of hits) {
       const found = this._openableFromObject(hit.object);
@@ -5011,6 +5367,8 @@ export class Viewer {
   _dbl(e) {
     e.preventDefault();
     e.stopPropagation();
+    const { hit: front, ctorHit } = this._hitSceneObject(e);
+    if (ctorHit || this._fixtureRoot(front?.object) || front?.object?.userData.moduleId?.startsWith('__top_')) return;
     const hit = this._findOpenable(e);
     if (hit) {
       this._lastTap = null;
@@ -5020,6 +5378,11 @@ export class Viewer {
 
   _key(e) {
     if (e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT' || e.target.tagName === 'TEXTAREA') return;
+    if ((e.ctrlKey || e.metaKey) && e.code === 'KeyD') return;
+    if (e.key === 'Alt' && this._refreshWallSnap(true)) {
+      e.preventDefault();
+      return;
+    }
     if (e.code) this.keysHeld.add(e.code);
     if (e.key === 'Control' || e.key === 'Meta') {
       // key-repeat при удержании Ctrl иначе каждые ~30мс сносит ghost
@@ -5045,6 +5408,10 @@ export class Viewer {
     }
     if (e.key === 'r' || e.key === 'R') {
       this.placeRot = (this.placeRot + 90) % 360;
+      if (this.mode.startsWith('place')) {
+        if (this.surfacePointer) this._updateGhost(this.surfacePointer);
+        return;
+      }
       if (this.sel.obstacleId) this.h.onRotateObstacle?.(this.sel.obstacleId, 90);
       else if (this.sel.moduleId) this.h.onRotate?.(this.sel.moduleId, 90);
       if (this.sel.fixtureId) this.h.onRotateFixture?.(this.sel.fixtureId, 90);
@@ -5092,10 +5459,42 @@ export class Viewer {
       this.h.onDockMode?.(false);
     }
     if (e.key === 'Shift') this.shiftHeld = false;
+    if (e.key === 'Alt' && this._refreshWallSnap(false)) e.preventDefault();
   }
 
-  _updateGhost(e) {
+  _refreshWallSnap(held) {
+    if (!this.lastScenePointer) return false;
+    const activePlacement = this.surfacePlacement?.newObject && this.surfacePlacement.surface === 'free'
+      && this.surfacePlacement.kind !== 'countertop';
+    const pr = this.press;
+    const moving = pr?.dragging && ((pr.ctorKind === 'obstacle' || pr.fixBase?.kind === 'obstacle' || pr.fixBase?.kind === 'userobj')
+      && (!pr.fixHandle || ['moveX', 'moveZ', 'moveXZ'].includes(pr.fixHandle.axis)));
+    if (!activePlacement && !moving) return false;
+    this._move(this.lastScenePointer, held);
+    return true;
+  }
+
+  _updateGhost(e, altHeld = e.altKey) {
     this.ghostGroup.clear();
+    if (this.mode === 'placeSurface') {
+      this.surfacePointer = e;
+      const pose = this._surfacePlacementAt(e, altHeld);
+      if (!pose) return;
+      const { h } = this.surfacePlacement;
+      const surface = pose.target.kind;
+      this.surfaceGhost.position.set(pose.x, pose.bottom + h / 2, pose.z);
+      this.surfaceGhost.rotation.y = pose.rot * Math.PI / 180;
+      this.surfaceGhost.material.color.setHex(surface === 'free' ? 0x2563eb : 0x0d9488);
+      this.ghostGroup.add(this.surfaceGhost);
+      if (surface !== 'free') {
+        const { point, nx, nz } = pose.target;
+        this.surfaceMarker.position.copy(point);
+        if (surface === 'wall') this.surfaceMarker.rotation.set(0, Math.atan2(nx, nz), 0);
+        else this.surfaceMarker.rotation.set(Math.PI / 2, 0, 0);
+        this.ghostGroup.add(this.surfaceMarker);
+      }
+      return;
+    }
     if (this.mode === 'placeFixture') {
       const hit = this._hitForFixture(e);
       if (!hit) return;
@@ -5121,38 +5520,33 @@ export class Viewer {
       const mat = new THREE.MeshStandardMaterial({
         color: 0x0d9488, transparent: true, opacity: 0.45, depthWrite: false,
       });
-      if (c.kind === 'opening') {
-        const hit = this._hitRoomPart(e);
-        if (!hit || hit.kind !== 'wall') return;
-        const w = +c.width || 900, h = +c.height || 2100;
-        const sill = +c.sill || 0;
-        const box = new THREE.Mesh(new THREE.BoxGeometry(w, h, 80), mat);
-        box.position.set(hit.point.x, sill + h / 2, hit.point.z);
-        // ориентировать вдоль нормали стены
-        const segs = (() => { try { return roomWallSegments(this.room); } catch { return []; } })();
-        const seg = segs[hit.edgeIndex];
-        if (seg) box.rotation.y = Math.atan2(-seg.nx, -seg.nz);
-        this.ghostGroup.add(box);
-      } else {
-        const hit = this._hitPlane(e);
-        if (!hit || hit.object?.userData?.plane !== 'floor') return;
-        const w = +c.w || 400, d = +c.d || 400;
-        const y0 = +c.y0 || 0, y1 = Math.min(+c.y1 || 2700, this.room?.height || 2700);
-        const hh = Math.max(50, y1 - y0);
-        const box = new THREE.Mesh(new THREE.BoxGeometry(w, hh, d), mat);
-        box.position.set(hit.point.x, y0 + hh / 2, hit.point.z);
-        box.rotation.y = (this.placeRot * Math.PI) / 180;
-        this.ghostGroup.add(box);
-      }
+      const hit = this._hitPlacementWall(e);
+      if (!hit) return;
+      const w = +c.width || 900, h = +c.height || 2100;
+      const sill = c.copying ? (+c.sill || 0) : c.type === 'window' ? Math.max(0, hit.point.y - h / 2) : 0;
+      const box = new THREE.Mesh(new THREE.BoxGeometry(w, h, 80), mat);
+      box.position.set(hit.point.x, sill + h / 2, hit.point.z);
+      box.rotation.y = Math.atan2(-hit.nx, -hit.nz);
+      this.ghostGroup.add(box);
       return;
     }
     const hit = this._hitPlane(e);
     if (!hit) return;
     const mat = new THREE.MeshStandardMaterial({ color: 0x1f6feb, transparent: true, opacity: 0.35, depthWrite: false });
+    if (this.mode === 'place') {
+      const { wall, edgeIndex } = hit.object.userData;
+      const pose = this.h.previewModule?.(hit.point.x, hit.point.z, wall || null, hit.point.y, this.placeRot, edgeIndex);
+      if (!pose) return;
+      const { w, h, d, elev } = pose;
+      const center = localToWorld(pose, w / 2, elev + h / 2, d / 2);
+      const box = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), mat);
+      box.position.set(center.x, center.y, center.z);
+      box.rotation.y = (pose.rot * Math.PI) / 180;
+      this.ghostGroup.add(box);
+      return;
+    }
     let w = 600, d = 560, h = 870;
-    if (this.mode === 'place' && this.placeType?.p) {
-      w = +this.placeType.p.width; d = +this.placeType.p.depth; h = +this.placeType.p.height;
-    } else if (this.mode === 'placeFixture' && this.placeFixture) {
+    if (this.mode === 'placeFixture' && this.placeFixture) {
       const def = FIXTURE_CATALOG[this.placeFixture];
       if (def) { w = def.w; d = def.d; h = def.h; }
     }

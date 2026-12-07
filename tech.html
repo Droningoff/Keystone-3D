@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Заказы · Keystone-3D</title>
+  <link rel="stylesheet" href="css/tech.css?v=20261207a">
+</head>
+<body>
+  <main class="tech-page">
+    <header class="tech-header">
+      <div>
+        <p class="tech-brand">Keystone-3D</p>
+        <h1>Заказы техменеджера</h1>
+      </div>
+      <nav class="tech-toolbar">
+        <span id="authUserLabel"></span>
+        <a id="techSceneLink" href="index.html" hidden>Конструктор</a>
+        <a id="authAdminLink" href="admin.html" hidden>Админ</a>
+        <button id="authLogout" type="button" hidden>Выйти</button>
+      </nav>
+    </header>
+    <p id="techNotice" class="tech-notice" hidden></p>
+    <section id="techQueue" hidden aria-labelledby="techQueueTitle">
+      <div class="tech-toolbar">
+        <h2 id="techQueueTitle">В обработке в УПП</h2>
+        <button id="techReload" type="button">Обновить</button>
+      </div>
+      <div class="tech-table">
+        <table>
+          <thead><tr><th>Заказ</th><th>Номер КД</th><th>Дата</th><th>Сцена</th><th>Модель Базиса</th><th>Статус Keystone-3D</th></tr></thead>
+          <tbody id="techOrders"></tbody>
+        </table>
+      </div>
+      <button id="techMore" type="button" hidden>Показать ещё</button>
+    </section>
+    <p id="techMessage" class="tech-message" role="status" aria-live="polite"></p>
+  </main>
+  <script type="module" src="js/tech.js?v=20261207a"></script>
+</body>
+</html>

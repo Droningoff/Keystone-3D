@@ -65,7 +65,7 @@ export function ensureAdvancedFields(room) {
   if (!room) return room;
   const L = +room.length || 4000;
   const D = +room.depth || 3500;
-  const H = +room.height || 2700;
+  const H = +room.height || +room.ceiling?.height || 2700;
   if (!Array.isArray(room.planFloor) || room.planFloor.length < 3) {
     room.planFloor = rectPlan(L, D);
   } else {
@@ -85,10 +85,12 @@ export function ensureAdvancedFields(room) {
   if (!room.ceiling || typeof room.ceiling !== 'object') {
     room.ceiling = { mode: 'flat', height: H, samples: [] };
   }
-  if (room.ceiling.height == null) room.ceiling.height = H;
   if (!Array.isArray(room.ceiling.samples)) room.ceiling.samples = [];
   if (!room.ceiling.mode) {
     room.ceiling.mode = room.ceiling.samples.length ? 'samples' : 'flat';
+  }
+  if (room.ceiling.height == null || room.ceiling.mode !== 'samples' || !room.ceiling.samples.length) {
+    room.ceiling.height = H;
   }
   if (!Array.isArray(room.obstacles)) room.obstacles = [];
   ensureLevels(room);
@@ -395,19 +397,20 @@ export function setRoomFootprint(room, length, depth) {
   syncSimpleAABB(room);
 }
 
-/** Высота помещения + плоский потолок (samples не трогаем по форме). */
+/** Задать высоту до нижней точки потолка, сохраняя перепады высот. */
 export function setRoomHeight(room, height) {
   if (!room) return;
   const H = Math.max(100, Math.round(+height || 2700));
-  room.height = H;
-  if (!room.ceiling || typeof room.ceiling !== 'object') {
-    room.ceiling = { mode: 'flat', height: H, samples: [] };
+  ensureAdvancedFields(room);
+  const ceiling = room.ceiling;
+  if (ceiling.mode === 'samples' && ceiling.samples.length) {
+    const delta = H - minCeilingHeight(room);
+    for (const sample of ceiling.samples) sample.h = +sample.h + delta;
   } else {
-    room.ceiling.height = H;
-    if (room.ceiling.mode !== 'samples' || !room.ceiling.samples?.length) {
-      room.ceiling.mode = 'flat';
-    }
+    ceiling.mode = 'flat';
   }
+  room.height = ceiling.height = H;
+  ensureLevels(room);
 }
 
 /** Ключ активного плана: floor | ref | ceil → массив вершин. */
@@ -798,6 +801,39 @@ function distToSeg(px, pz, x1, z1, x2, z2) {
 
 export function footprintInsideRoom(room, cornersXZ, tol = 2) {
   return (cornersXZ || []).every((p) => pointInRoom(room, p.x, p.z, tol));
+}
+
+/** Проверка сечения габарита по всем замеренным поясам, включая углы вогнутого контура. */
+export function volumeFootprintInsideRoom(room, corners, bottom, top, tol = 5) {
+  const heights = [bottom, top, ...levelsWithPlans(room).filter((l) => l.h > bottom && l.h < top).map((l) => l.h)];
+  const cross = (ax, az, bx, bz) => ax * bz - az * bx;
+  for (const height of heights) {
+    const plan = planAtHeight(room, height);
+    if (plan.length < 3) continue;
+    const sides = plan.map((a, i) => [a, plan[(i + 1) % plan.length]]);
+    const inside = (x, z) => pointInPolygon(x, z, plan)
+      || sides.some(([a, b]) => distToSeg(x, z, a.x, a.z, b.x, b.z) <= tol);
+    for (let i = 0; i < corners.length; i++) {
+      const a = corners[i], b = corners[(i + 1) % corners.length];
+      if (!inside(a.x, a.z)) return false;
+      const dx = b.x - a.x, dz = b.z - a.z;
+      const cuts = [0, 1];
+      for (const [c, d] of sides) {
+        const sx = d.x - c.x, sz = d.z - c.z;
+        const det = cross(dx, dz, sx, sz);
+        if (Math.abs(det) < 0.000001) continue;
+        const t = cross(c.x - a.x, c.z - a.z, sx, sz) / det;
+        const u = cross(c.x - a.x, c.z - a.z, dx, dz) / det;
+        if (t > 0 && t < 1 && u >= 0 && u <= 1) cuts.push(t);
+      }
+      cuts.sort((p, q) => p - q);
+      for (let j = 1; j < cuts.length; j++) {
+        const t = (cuts[j - 1] + cuts[j]) / 2;
+        if (!inside(a.x + dx * t, a.z + dz * t)) return false;
+      }
+    }
+  }
+  return true;
 }
 
 function triangulateFan(verts) {
