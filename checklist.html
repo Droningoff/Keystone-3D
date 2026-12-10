@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Чек-лист по заказу · Keystone 3D</title>
+  <link rel="icon" type="image/png" href="assets/keystone-3d-favicon.png">
+  <link rel="stylesheet" href="css/brand.css?v=20261210d">
+  <link rel="stylesheet" href="css/tech.css?v=20261208e">
+  <link rel="stylesheet" href="css/checklist.css?v=20261210b">
+</head>
+<body class="tech-app">
+  <header class="app-header">
+    <div class="tech-header tech-width">
+      <span class="app-brand"><span class="app-brand-symbol"><img src="assets/keystone-3d-header.png?v=20261209b" alt="" width="2172" height="724"></span><span>Keystone <span class="app-brand-accent">3D</span></span></span>
+      <nav class="tech-toolbar">
+        <span id="authUserLabel"></span>
+        <button id="authLogout" type="button" hidden>Выйти</button>
+      </nav>
+    </div>
+  </header>
+  <main class="tech-page tech-width">
+    <div class="checklist-heading">
+      <nav class="tech-action-buttons" aria-label="Навигация по заказу">
+        <a id="checklistBack" class="tech-button" href="tech.html">← К заказам</a>
+        <a id="checklistScene" class="tech-button" href="index.html" hidden>← К сцене</a>
+      </nav>
+      <h1 id="checklistTitle">Чек-лист по заказу</h1>
+    </div>
+    <p id="checklistDocument" aria-live="polite" hidden></p>
+    <p id="checklistStatus" role="status" aria-live="polite">Загружаем чек-лист из 1С…</p>
+    <p id="checklistWarning" class="checklist-warning" role="status" hidden></p>
+    <section id="checklistEditor" hidden>
+      <div class="checklist-tools">
+        <label>Вид проверки <select id="checklistType"></select></label>
+        <div class="tech-action-buttons">
+          <button type="button" id="checklistReload">Загрузить из 1С</button>
+          <button type="button" id="checklistDraft">Сохранить черновик</button>
+          <button type="button" id="checklistSend" class="checklist-primary">Передать в 1С</button>
+        </div>
+      </div>
+      <nav id="checklistSections" aria-label="Разделы чек-листа"></nav>
+      <h2 id="checklistSectionTitle"></h2>
+      <div id="checklistScroll" role="region" aria-labelledby="checklistSectionTitle" tabindex="0">
+        <div id="checklistSheet"></div>
+      </div>
+      <div class="checklist-navigation">
+        <button type="button" id="checklistPrev">← Предыдущий раздел</button>
+        <button type="button" id="checklistNext">Следующий раздел →</button>
+      </div>
+    </section>
+  </main>
+  <dialog id="checklistDecision" aria-labelledby="checklistDecisionTitle" aria-describedby="checklistDecisionText">
+    <form method="dialog">
+      <h2 id="checklistDecisionTitle"></h2>
+      <p id="checklistDecisionText"></p>
+      <div class="tech-action-buttons">
+        <button value="cancel" autofocus>Отмена</button>
+        <button id="checklistDecisionContinue" value="continue"></button>
+      </div>
+    </form>
+  </dialog>
+  <script type="module" src="js/checklist.js?v=20261210c"></script>
+</body>
+</html>

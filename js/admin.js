@@ -1,5 +1,8 @@
-import { gatePage } from './authGate.js?v=20261207d';
-import { authRequest } from './auth.js?v=20261207d';
+import { gatePage } from './authGate.js?v=20261209';
+import { authRequest } from './auth.js?v=20261208';
+import { DEFAULT_ROLES, PERMISSION_GROUPS } from './access.js?v=20261208';
+import { onPublicPages } from './publicPreview.js?v=20261207d';
+import { copyTextFrom } from './copyText.js';
 import {
   loadSiteSettings, getSiteSettings, saveSiteSettingsOverride,
   exportSiteSettingsJson, clearSiteSettingsOverride,
@@ -7,6 +10,10 @@ import {
 
 const $ = (s) => document.querySelector(s);
 let users = [];
+let roles = DEFAULT_ROLES;
+
+const roleOptions = (selected = '') => roles.map(({ id, name }) =>
+  `<option value="${esc(id)}"${id === selected ? ' selected' : ''}>${esc(name)}</option>`).join('');
 
 function status(msg, ok = true) {
   const el = $('#admStatus');
@@ -32,15 +39,15 @@ function renderUsers() {
       <td><input data-f="name" value="${esc(u.name || '')}"></td>
       <td>
         <select data-f="role">
-          <option value="user"${u.role === 'user' ? ' selected' : ''}>Пользователь</option>
-          <option value="admin"${u.role === 'admin' ? ' selected' : ''}>Администратор</option>
-          <option value="tech"${u.role === 'tech' ? ' selected' : ''}>Техменеджер</option>
+          ${roleOptions(u.role)}
         </select>
       </td>
-      <td><input data-f="active" type="checkbox"${u.active !== false ? ' checked' : ''}></td>
+      <td><input data-f="active" type="checkbox"${u.active !== false ? ' checked' : ''}>
+        ${u.pendingActivation ? '<span class="muted">Ожидает активации</span>' : ''}</td>
       <td><input data-f="password" type="password" placeholder="не менять" autocomplete="new-password"></td>
       <td class="btnrow">
         <button type="button" data-act="save">Сохранить</button>
+        ${u.pendingActivation ? '<button type="button" data-act="code">Новый код</button>' : ''}
         <button type="button" data-act="del" class="danger">Удалить</button>
       </td>
     </tr>
@@ -48,6 +55,17 @@ function renderUsers() {
 
   tbody.querySelectorAll('tr').forEach((tr) => {
     const login = tr.getAttribute('data-login');
+    const codeButton = tr.querySelector('[data-act="code"]');
+    if (codeButton) codeButton.onclick = async () => {
+      codeButton.disabled = true;
+      try {
+        const result = await authRequest('admin/users/' + encodeURIComponent(login) + '/code', 'POST');
+        users = result.users;
+        renderUsers();
+        showCode(login, result);
+      } catch (e) { status(e.message, false); }
+      finally { codeButton.disabled = false; }
+    };
     tr.querySelector('[data-act="save"]').onclick = async () => {
       try {
         const patch = {
@@ -76,6 +94,85 @@ function renderUsers() {
       }
     };
   });
+}
+
+function showCode(login, { code, expiresAt }) {
+  $('#admCodeLogin').textContent = login;
+  $('#admCodeValue').textContent = code;
+  const date = new Intl.DateTimeFormat('ru-RU', {
+    dateStyle: 'medium', timeStyle: 'short', timeZone: 'Europe/Moscow',
+  }).format(expiresAt);
+  $('#admCodeExpiry').textContent = `Действует до ${date} по Москве. Код используется один раз.`;
+  $('#admCodeDialog').showModal();
+}
+
+function wireRoles() {
+  const section = $('#admRoles'), picker = $('#admRoleSelect'), form = $('#admRoleForm');
+  const name = form.elements.namedItem('roleName'), feedback = $('#admRoleStatus');
+  const remove = $('#admRoleDelete'), copy = $('#admRoleCopy'), create = $('#admRoleNew');
+  const submit = form.querySelector('[type=submit]');
+  let editing = null, pending = false;
+  $('#admPermissions').innerHTML = PERMISSION_GROUPS.map(([group, entries]) => `<fieldset>
+    <legend>${group}</legend>
+    ${entries.map(([key, title]) => `<label class="chk"><input type="checkbox" name="permissions" value="${key}">${title}</label>`).join('')}
+  </fieldset>`).join('');
+
+  const say = (text, error = false) => {
+    feedback.textContent = text;
+    feedback.classList.toggle('error', error);
+  };
+  function show(role, asCopy = false) {
+    editing = asCopy ? null : role?.id ?? null;
+    picker.innerHTML = (editing ? '' : '<option value="">Новая роль</option>') + roleOptions(editing);
+    picker.value = editing || '';
+    name.value = asCopy ? `${role.name.slice(0, 72)} (копия)` : role?.name ?? '';
+    form.querySelectorAll('[name=permissions]').forEach((input) => {
+      input.checked = role?.permissions.includes(input.value) ?? false;
+    });
+    remove.hidden = !editing || DEFAULT_ROLES.some(({ id }) => id === editing);
+    $('#admAdminRoleNote').hidden = editing !== 'admin';
+    copy.disabled = !editing;
+    say('');
+  }
+  picker.onchange = () => show(roles.find(({ id }) => id === picker.value));
+  create.onclick = () => { show(); name.focus(); };
+  copy.onclick = () => { show(roles.find(({ id }) => id === editing), true); name.focus(); };
+  async function change(action) {
+    if (pending) return;
+    pending = true;
+    const controls = [picker, create, copy, remove, submit];
+    controls.forEach((element) => { element.disabled = true; });
+    try { await action(); }
+    catch (error) { say(error.message, true); }
+    finally {
+      pending = false;
+      controls.forEach((element) => { element.disabled = false; });
+      copy.disabled = !editing;
+    }
+  }
+  form.onsubmit = (event) => {
+    event.preventDefault();
+    const data = new FormData(form);
+    const payload = { name: name.value.trim(), permissions: data.getAll('permissions') };
+    if (!payload.name) { say('Укажите название роли.', true); name.focus(); return; }
+    return change(async () => {
+      const path = editing ? 'admin/roles/' + editing : 'admin/roles';
+      roles = await authRequest(path, editing ? 'PUT' : 'POST', payload);
+      show(roles.find(({ id, name }) => editing ? id === editing : name === payload.name));
+      renderUsers();
+      say('Роль сохранена.');
+    });
+  };
+  remove.onclick = () => {
+    if (!confirm(`Удалить роль «${name.value}»?`)) return;
+    return change(async () => {
+      roles = await authRequest('admin/roles/' + editing, 'DELETE');
+      show(roles[0]);
+      say('Роль удалена.');
+    });
+  };
+  show(roles[0]);
+  section.hidden = false;
 }
 
 function esc(s) {
@@ -139,18 +236,71 @@ function readSettingsForm() {
 }
 
 function wire() {
-  $('#admUserAdd').onclick = async () => {
-    const login = prompt('Логин нового пользователя:');
-    if (!login) return;
-    const password = prompt('Пароль:');
-    if (!password) { status('Нужен пароль', false); return; }
-    const name = prompt('Отображаемое имя:', login) || login;
+  const dialog = $('#admUserDialog'), form = $('#admUserForm');
+  const fields = form.querySelector('fieldset'), submit = form.querySelector('[type=submit]');
+  const cancel = $('#admUserCancel'), error = $('#admUserError'), created = $('#admUserCreated');
+  const passwordMode = form.elements.namedItem('passwordMode'), password = form.elements.namedItem('password');
+  function showPasswordField() {
+    const manual = passwordMode.value === 'password';
+    $('#admManualPassword').hidden = !manual;
+    password.required = manual;
+    if (!manual) password.value = '';
+  }
+  $('#admPasswordMode').hidden = onPublicPages;
+  passwordMode.onchange = showPasswordField;
+  $('#admCopyCode').onclick = async () => {
+    const feedback = $('#admCodeFeedback');
+    feedback.textContent = await copyTextFrom($('#admCodeValue'))
+      ? 'Код скопирован.' : 'Код выделен. Нажмите Ctrl+C, чтобы скопировать.';
+  };
+  $('#admCodeDialog').onclose = () => { $('#admCodeValue').textContent = $('#admCodeFeedback').textContent = ''; };
+  $('#admUserAdd').onclick = () => {
+    created.textContent = '';
+    form.reset();
+    form.elements.namedItem('role').innerHTML = roleOptions('user');
+    passwordMode.value = onPublicPages ? 'password' : 'code';
+    showPasswordField();
+    dialog.showModal();
+  };
+  cancel.onclick = () => dialog.close();
+  dialog.oncancel = (event) => {
+    if (submit.disabled) event.preventDefault();
+  };
+  dialog.onclose = () => { form.reset(); error.textContent = ''; };
+  form.oninput = () => { error.textContent = ''; };
+  form.onsubmit = async (event) => {
+    event.preventDefault();
+    if (submit.disabled) return;
+    const data = new FormData(form);
+    const login = data.get('login').trim().toLowerCase();
+    if (!login || /[\s/\\]/.test(login)) {
+      error.textContent = 'Укажите логин без пробелов и косых черт.';
+      form.elements.namedItem('login').focus();
+      return;
+    }
+
+    fields.disabled = submit.disabled = cancel.disabled = true;
+    submit.textContent = 'Создаём…';
+    error.textContent = '';
     try {
-      users = await authRequest('admin/users', 'POST', { login, password, name, role: 'user', active: true });
-      status(`Создан: ${login}`);
+      const mode = data.get('passwordMode');
+      const result = await authRequest('admin/users', 'POST', {
+        login, passwordMode: mode, ...(mode === 'password' && { password: data.get('password') }),
+        name: data.get('name').trim() || login,
+        role: data.get('role'), active: true,
+      });
+      users = result.users || result;
       renderUsers();
+      dialog.close();
+      if (result.code) {
+        created.textContent = `Пользователь ${login} ожидает активации.`;
+        showCode(login, result);
+      } else created.textContent = `Пользователь ${login} создан и может войти.`;
     } catch (e) {
-      status(String(e.message || e), false);
+      error.textContent = String(e.message || e);
+    } finally {
+      fields.disabled = submit.disabled = cancel.disabled = false;
+      submit.textContent = 'Создать';
     }
   };
 
@@ -194,6 +344,10 @@ function wire() {
   try {
     if (!await gatePage({ requireAdmin: true })) return;
     users = await authRequest('admin/users');
+    if (!onPublicPages) {
+      roles = await authRequest('admin/roles');
+      wireRoles();
+    }
     await loadSiteSettings();
     wire();
     renderUsers();

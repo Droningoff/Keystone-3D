@@ -3,8 +3,10 @@
 <head>
   <meta charset="utf-8">
   <title>Конструктор модулей v2 — правила и шаблоны</title>
-  <link rel="stylesheet" href="css/app.css?v=20261207a">
-  <link rel="stylesheet" href="css/module2.css?v=20261028v2b">
+  <link rel="icon" type="image/png" href="assets/keystone-3d-favicon.png">
+  <link rel="stylesheet" href="css/brand.css?v=20261210d">
+  <link rel="stylesheet" href="css/app.css?v=20261209">
+  <link rel="stylesheet" href="css/module2.css?v=20261208">
   <script type="importmap">
   {
     "imports": {
@@ -15,9 +17,10 @@
   </script>
 </head>
 <body class="v2-page auth-locked">
-  <header>
+  <header class="app-header">
+    <span class="app-brand"><span class="app-brand-symbol"><img src="assets/keystone-3d-header.png?v=20261209b" alt="" width="2172" height="724"></span><span>Keystone <span class="app-brand-accent">3D</span></span></span>
     <a class="btn-link" href="index.html?v=20261127g">← Сцена</a>
-    <a class="btn-link" href="module.html?v=20261127g" title="Классический редактор деталей">Модуль v1</a>
+    <a class="btn-link" data-permission="module1" href="module.html?v=20261127g" title="Классический редактор деталей">Модуль v1</a>
     <input id="v2Name" class="prj-name" value="Новый модуль" title="Имя модуля">
     <div class="spacer"></div>
     <span id="authUserLabel" class="auth-user"></span>
@@ -25,8 +28,8 @@
     <button type="button" id="authLogout" hidden>Выйти</button>
     <span id="v2Status" class="muted"></span>
     <button type="button" id="v2Rebuild">Пересобрать</button>
-    <button type="button" id="v2Export">JSON</button>
-    <button type="button" id="v2Bazis" class="primary">Базис .js</button>
+    <button type="button" id="v2Export" data-permission="projectFiles">JSON</button>
+    <button type="button" id="v2Bazis" data-permission="bazisExport" class="primary">Базис .js</button>
   </header>
 
   <main class="v2-main">
@@ -94,6 +97,6 @@
     </aside>
   </main>
 
-  <script type="module" src="js/module2/app.js?v=20261207d"></script>
+  <script type="module" src="js/module2/app.js?v=20261209"></script>
 </body>
 </html>

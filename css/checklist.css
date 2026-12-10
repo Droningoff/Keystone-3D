@@ -1,0 +1,67 @@
+.checklist-heading, .checklist-tools, .checklist-navigation {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+}
+.checklist-heading h1 { margin: 0; }
+.checklist-tools { justify-content: space-between; align-items: end; }
+.checklist-tools label { display: grid; gap: 4px; }
+.checklist-navigation { justify-content: space-between; margin-block: 12px; }
+.checklist-primary { background: var(--brand-green); border-color: var(--ui-accent-border); }
+.checklist-primary:not(:disabled):hover { background: var(--ui-accent-hover); }
+#checklistStatus.error { color: #a12525; }
+.checklist-warning {
+  padding: 9px 12px;
+  border: 1px solid #d3c6a9;
+  border-radius: 6px;
+  background: #f7eedc;
+  color: #643e17;
+}
+#checklistStatus:empty, #checklistDocument:empty { display: none; }
+#checklistDocument { margin: 8px 0 12px; color: var(--ui-muted); font-weight: 600; }
+#checklistSections { display: flex; flex-wrap: wrap; gap: 5px; margin-block-start: 12px; }
+#checklistSections button { min-width: 32px; padding: 5px 8px; }
+#checklistSections [aria-current] { background: var(--brand-green); border-color: var(--ui-accent-border); font-weight: 650; }
+#checklistSectionTitle { font-size: 17px; margin-block: 14px 8px; }
+#checklistDecision {
+  width: min(460px, calc(100% - 32px));
+  padding: 20px;
+  border: 1px solid var(--ui-border);
+  border-radius: 12px;
+  background: var(--ui-surface);
+  color: var(--ui-ink);
+}
+#checklistDecision h2 { margin: 0; }
+#checklistDecision .tech-action-buttons { justify-content: flex-end; }
+#checklistDecision::backdrop { background: rgb(41 45 36 / .45); }
+#checklistScroll {
+  overflow: auto;
+  background: var(--ui-surface);
+  border: 1px solid var(--ui-border);
+  border-radius: 8px;
+}
+#checklistSheet { display: grid; grid-auto-rows: minmax(25px, auto); align-content: start; padding: 10px; }
+.checklist-cell {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  white-space: pre-line;
+  overflow-wrap: anywhere;
+  padding: 3px 4px;
+}
+.checklist-cell:has(input) {
+  padding: 1px;
+  border: 1px solid var(--ui-border);
+  border-radius: 4px;
+  background: var(--ui-selected);
+}
+.checklist-cell:has(input[type="checkbox"]) { justify-content: center; }
+.checklist-cell input:not([type="checkbox"]) {
+  width: 100%;
+  min-width: 0;
+  padding: 2px 3px;
+  border: 0;
+  background: transparent;
+}
+.checklist-cell input[aria-invalid="true"] { box-shadow: inset 0 0 0 2px #a12525; }

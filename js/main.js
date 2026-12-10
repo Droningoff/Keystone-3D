@@ -3,8 +3,8 @@ import {
   MODULE_TYPES, BUTT_SIDES, createModule, newId, newProject, buildProject, snapPos, nextFreeX,
   moduleTitle, panelSize, resolveDoors, migrateProject, toggleFront, setAllFronts,
   createLibModule, isLib, moduleRow, listDockSockets, applyDock, nearestDockSide, moduleLocalSize, DEFAULT_MATS,
-  localToWorld, th, DEFAULT_EDGE_WIDTH, moduleWallClearance, isOutlineModule,
-} from './model.js?v=20261204h';
+  localToWorld, th, DEFAULT_EDGE_WIDTH, moduleWallClearance, moduleLocalFootprint, isOutlineModule,
+} from './model.js?v=20261210b';
 import { loadSamoletIndex, samoletIndex, libGeomTried, libGeom, libPreview, ensureLibGeoms, loadLibGeom, libSpec, findLib } from './samolet.js?v=20261029j';
 import { ExplodeView } from './explode.js?v=20261028m';
 import { WALL_BY_ID, placeOnWall } from './walls.js?v=20261110a';
@@ -19,11 +19,13 @@ import {
 import { chainFromPoints, wallPose } from './roomPlan.js?v=20261127n';
 import { openPlanEditorGraph } from './planEditorGraph.js?v=20261204e';
 const roomWallLabel = (i) => wallLabel(project.room, i);
-import { validateFit } from './roomFit.js?v=20261204h';
+import { validateFit } from './roomFit.js?v=20261208a';
 import {
-  showRoomPrompt, renderWallPropsHtml, CONSTRUCTION_CATALOG, CTOR_ICONS, renderPlanSvg,
-} from './roomEdit.js?v=20261124d';
+  showRoomPrompt, renderWallPropsHtml, CONSTRUCTION_CATALOG, CTOR_ICONS, outlinePreview, renderPlanSvg,
+} from './roomEdit.js?v=20261210c';
+import { DEFAULT_CORNICE_DEPTH, moduleCorniceProfiles } from './sceneParts.js?v=20261210c';
 import { loadBrief, saveBrief, buildAiPrompt } from './brief.js?v=20261028m';
+import { copyTextFrom } from './copyText.js';
 import { loadLlmSettings, saveLlmSettings, listModels } from './llm.js?v=20261028m';
 import { planKitchenWithLlm } from './planner.js?v=20261028m';
 import { toBazisScript, bazisSmokeTest, bazisExportCheck, resolveSamoletBase, resolveUserCatalogBase } from './bazis.js?v=20261028m';
@@ -35,10 +37,10 @@ import {
   fixturesByCategory, communicationsCatalog, socketBlockCount, socketBlockWidth,
   isWallPlateKind, resolveFixtureType,
 } from './fixtures.js?v=20261204b';
-import { Viewer } from './viewer.js?v=20261204h';
-import { projectFromEkkd } from './ekkd.js?v=20261204h';
-import { setupTechEditor } from './techEditor.js?v=20261207d';
-import { toBazisSceneScript } from './bazisScene.js?v=20261204h';
+import { Viewer } from './viewer.js?v=20261210c';
+import { projectFromEkkd } from './ekkd.js?v=20261210c';
+import { setupTechEditor } from './techEditor.js?v=20261210f';
+import { toBazisSceneScript } from './bazisScene.js?v=20261210c';
 import { snapFixture, resolveFixtures, resolveFixture, adaptModule, wallMountAt, wallMountedFixturePose } from './placement.js?v=20261204d';
 import {
   loadUserCatalog, userCatalogItems, userCatalogAll, addUserB3dFiles,
@@ -53,8 +55,8 @@ import {
   readObjSources, exportUserObjectsBlob, importUserObjectsFile,
 } from './userObjects.js?v=20261127k';
 import { openUserObjectDialog, pickFiles } from './userObjectsUi.js?v=20261127k';
-import { gatePage } from './authGate.js?v=20261207d';
-import { currentUser } from './auth.js?v=20261207d';
+import { gatePage } from './authGate.js?v=20261209';
+import { currentUser, hasPermission } from './auth.js?v=20261208';
 import {
   loadSiteSettings, applySiteSettingsToDom, applySiteSettingsToProject, getSiteSettings,
 } from './siteSettings.js?v=20261127h';
@@ -62,6 +64,7 @@ import {
 const $ = (s) => document.querySelector(s);
 const STORE = 'furniture-constructor-project';
 const techId = new URLSearchParams(location.search).get('order');
+if (techId) document.querySelector('[data-act="importEkkd"]').dataset.permission = 'orderFiles';
 let onTechChange;
 
 let project = migrateProject(techId ? newProject() : load() || demoProject());
@@ -339,7 +342,8 @@ const viewer = new Viewer($('#viewport'), {
     if (!placeEntry) return null;
     const { pos, params } = modulePlacement(x, z, wall, y, rot, edgeIndex);
     const mat = { ...DEFAULT_MATS, ...placeEntry.mat };
-    return { ...pos, ...moduleLocalSize({ type: placeEntry.type, p: params, mat }) };
+    const module = { type: placeEntry.type, p: params, mat };
+    return { ...pos, ...moduleLocalSize(module), ...(params.corner && { outline: moduleLocalFootprint(module) }) };
   },
   onPlaceFixture: (hit, rot) => placeFixtureAt(hit, rot),
   previewFixture: (type, hit, rot) => {
@@ -535,6 +539,7 @@ function placeModuleAt(x, z, wall, y, rot, edgeIndex = null) {
     : placeEntry.type === 'lib'
       ? createLibModule(placeEntry.entry, { ...pos, elev: params.elev })
       : createModule(placeEntry.type, pos.x, params, placeEntry.mat || {}, pos);
+  if (!placeEntry.copy && params.corner) m.name = placeEntry.name;
   project.modules.push(m);
   sel = { moduleId: m.id, panelKey: null, fixtureId: null };
   viewer.setMode('select');
@@ -698,6 +703,7 @@ function refresh() {
 // ---------- Вкладки ----------
 document.querySelectorAll('.tab').forEach((t) => {
   t.onclick = () => {
+    if (t.hidden || t.hasAttribute('data-denied') || getComputedStyle(t).display === 'none') return;
     document.querySelectorAll('.tab').forEach((x) => {
       x.classList.remove('active');
       x.setAttribute('aria-selected', 'false');
@@ -941,6 +947,17 @@ function renderCommLib() {
       if (c) startPlaceFixture(c);
     };
   });
+  const outlines = $('#commOutlines');
+  outlines.hidden = !techId;
+  for (const card of outlines.querySelectorAll('[data-leg-outline]')) {
+    card.onclick = () => {
+      const input = $('#commLegHeight');
+      if (!input.reportValidity() || !Number.isFinite(input.valueAsNumber)) return input.focus();
+      const type = card.dataset.legOutline;
+      const legHeight = input.valueAsNumber;
+      startOutlinePlacement(type, card.textContent, { height: MODULE_TYPES[type].p.height + legHeight, legHeight });
+    };
+  }
 }
 
 // ---------- Библиотека «Самолет» ----------
@@ -1667,7 +1684,8 @@ function renderProps() {
     const ops = project.room.openings || [];
     el.innerHTML = `<h3>Проект</h3><p class="muted">Выберите модуль, объект или конструкцию. Двойной клик по фасаду — открыть/закрыть.</p>` +
       `<h4>Модули</h4>` +
-      project.modules.map((q, i) => `<div><a href="#" data-sel="${escHtml(q.id)}">${i + 1}. ${escHtml(moduleTitle(q))}</a> <span class="muted">(${q.x},${q.z}) ${q.rot || 0}°</span></div>`).join('') +
+      build.items.filter((item) => !item.virtual).sort((a, b) => a.number - b.number)
+        .map(({ module: q, number, title }) => `<div><a href="#" data-sel="${escHtml(q.id)}">${number}. ${escHtml(title)}</a> <span class="muted">(${q.x},${q.z}) ${q.rot || 0}°</span></div>`).join('') +
       `<h4>Столешницы</h4>` +
       ((build?.items || []).filter((it) => it.countertop).map(({ countertop: t, title }) =>
         `<div><a href="#" data-sel="${t.id}">${escHtml(title)}</a> <span class="muted">${t.width}×${t.depth}</span></div>`).join('') || '<p class="muted">нет</p>') +
@@ -1685,7 +1703,7 @@ function renderProps() {
     return;
   }
   const it = build.items.find((i) => i.module?.id === m.id);
-  if (isOutlineModule(m)) return renderOutlineProps(el, m);
+  if (isOutlineModule(m)) return renderOutlineProps(el, m, it.number);
   const p = it?.panels.find((q) => q.key === sel.panelKey);
   if (p) return p.orient === 'B' ? renderLibPanelProps(el, m, it, p) : renderPanelProps(el, m, it, p);
   if (isLib(m)) return renderLibProps(el, m, it);
@@ -1748,32 +1766,109 @@ function renderProps() {
   $('#b_apply_all').onclick = () => { commit(); project.modules.forEach((q) => q.mat = { ...m.mat }); log('Материалы применены ко всем', 'ok'); refresh(); };
 }
 
-function renderOutlineProps(el, m) {
-  const index = project.modules.indexOf(m) + 1;
+function renderOutlineProps(el, m, number) {
+  const legHeight = +m.p.legHeight || 0, plinth = +m.p.plinth || 0;
+  const isTall = m.type === 'outline_tall' || /^пенал(?:\s|$)/iu.test(m.name?.trimStart() || '');
+  const hasSupports = m.type !== 'outline_wall' || isTall || m.p.legHeight != null;
+  const profiles = moduleCorniceProfiles(m);
+  const cornices = m.type === 'outline_wall' || isTall ? [false, true].map((bottom) => {
+    const side = bottom ? 'bottom' : 'top';
+    const profile = profiles.find((item) => Boolean(item.bottom) === bottom);
+    return { side, bottom, profile, name: bottom ? 'Нижний карниз' : 'Верхний карниз' };
+  }) : [];
+  const { corner } = m.p;
   el.innerHTML = `
-    <h3>Модуль ${index} · ${MODULE_TYPES[m.type].title}</h3>
+    <h3>Модуль ${number} · ${MODULE_TYPES[isTall ? 'outline_tall' : m.type].title}</h3>
     <label>Наименование<input id="outline_name" type="text" value="${escHtml(m.name || '')}"></label>
     <div class="props-grid">
       ${numField('outline_x', 'X', m.x, 10)}
       ${numField('outline_z', 'Z', m.z, 10)}
       ${numField('outline_rot', 'Поворот °', m.rot, 1)}
       ${numField('outline_width', 'Ширина', m.p.width, 1)}
-      ${numField('outline_height', 'Высота', m.p.height, 1)}
-      ${numField('outline_depth', 'Глубина', m.p.depth, 1)}
+      ${numField('outline_height', 'Общая высота', m.p.height, 1)}
+      ${numField('outline_depth', corner ? 'Глубина корпуса' : 'Глубина', m.p.depth, 1)}
       ${numField('outline_elev', 'От пола', m.p.elev, 1)}
+      ${hasSupports ? numField('outline_legs', 'Высота ножек, мм', legHeight, 1) : ''}
     </div>
+    ${plinth > 0 ? `<p class="muted">Цоколь ${plinth} мм</p>` : ''}
+    ${cornices.map(({ side, name, profile }) => `
+      <label class="chk"><input type="checkbox" id="cornice_${side}"${profile ? ' checked' : ''}> ${name}</label>
+      ${profile ? `<div class="props-grid">
+        ${numField('cornice_' + side + '_height', 'Высота, мм', profile.height, 1)}
+        ${numField('cornice_' + side + '_depth', 'Глубина профиля, мм', profile.depth, 1)}
+      </div>` : ''}`).join('')}
+    ${corner ? `<h4>Переходной уголок</h4>
+      <label>Сторона со стороны фасада
+        <select id="outline_corner_side">
+          <option value="left"${corner.side === 'left' ? ' selected' : ''}>Слева</option>
+          <option value="right"${corner.side === 'right' ? ' selected' : ''}>Справа</option>
+        </select>
+      </label>
+      <div class="props-grid">
+        ${numField('outline_corner_width', 'Ширина уголка', corner.width, 1)}
+        ${numField('outline_corner_depth', 'Вылет уголка', corner.depth, 1)}
+        ${numField('outline_corner_offset', 'До уголка от торца с фасадом', corner.offset, 1)}
+      </div>
+      <p class="muted">Глубина с уголком ${Math.round((+m.p.depth + corner.depth) * 1000) / 1000} мм</p>` : ''}
     <div class="btnrow">
       <button id="outline_copy">Копировать на сцену</button>
       <button id="outline_delete" class="danger">Удалить</button>
     </div>`;
-  for (const [field, min] of Object.entries({ x: -Infinity, z: -Infinity, rot: -Infinity, width: 1, height: 1, depth: 1, elev: 0 })) {
+  for (const [field, min] of Object.entries({ x: -Infinity, z: -Infinity, rot: -Infinity, width: 1,
+    height: Math.max(legHeight, plinth) + 1, depth: 1, elev: 0 })) {
     const target = Object.hasOwn(m, field) ? m : m.p;
     $(`#outline_${field}`).onchange = ({ target: input }) => {
       if (!input.value.trim() || !Number.isFinite(+input.value)) { input.value = target[field]; return; }
       commit();
       target[field] = Math.max(min, +input.value);
+      if (field === 'width' && corner) {
+        corner.width = Math.min(corner.width, m.p.width);
+        corner.offset = Math.min(corner.offset, m.p.width - corner.width);
+      }
       refresh();
     };
+  }
+  if (corner) {
+    $('#outline_corner_side').onchange = ({ target }) => {
+      commit();
+      corner.side = target.value;
+      refresh();
+    };
+    for (const [field, min, max] of [
+      ['width', 1, m.p.width - corner.offset], ['depth', 0, Infinity], ['offset', 0, m.p.width - corner.width],
+    ]) {
+      $(`#outline_corner_${field}`).onchange = ({ target: input }) => {
+        if (!input.value.trim() || !Number.isFinite(+input.value)) { input.value = corner[field]; return; }
+        commit();
+        corner[field] = Math.min(max, Math.max(min, +input.value));
+        refresh();
+      };
+    }
+  }
+  if (hasSupports) $('#outline_legs').onchange = ({ target: input }) => {
+    if (!input.value.trim() || !Number.isFinite(+input.value)) { input.value = legHeight; return; }
+    const height = Math.max(0, +input.value);
+    commit();
+    m.p.legHeight = height;
+    m.p.height = Math.max(plinth + 1, m.p.height + (height || plinth) - (legHeight || plinth));
+    refresh();
+  };
+  for (const { side, bottom, profile } of cornices) {
+    const others = profiles.filter((item) => Boolean(item.bottom) !== bottom);
+    const setProfile = (next) => {
+      commit();
+      m.p.cornices = next ? [...others, next] : others;
+      refresh();
+    };
+    $('#cornice_' + side).onchange = ({ target }) =>
+      setProfile(target.checked ? { bottom, height: 40, depth: DEFAULT_CORNICE_DEPTH } : null);
+    if (!profile) continue;
+    for (const field of ['height', 'depth']) {
+      $(`#cornice_${side}_${field}`).onchange = ({ target }) => {
+        if (!(target.valueAsNumber > 0)) { target.value = profile[field]; return; }
+        setProfile({ ...profile, [field]: target.valueAsNumber });
+      };
+    }
   }
   $('#outline_name').onchange = ({ target }) => { commit(); m.name = target.value.trim(); refresh(); };
   $('#outline_copy').onclick = () => duplicateSelection();
@@ -2170,6 +2265,7 @@ document.addEventListener('click', (e) => {
 
 $('#cmdForm').onsubmit = (e) => {
   e.preventDefault();
+  if (techId || !hasPermission(currentUser(), 'brief')) return;
   const text = $('#cmd').value;
   if (!text.trim()) return;
   log('> ' + text);
@@ -2264,7 +2360,7 @@ const actions = {
     refresh();
     openRoomPlan(true);
   },
-  importEkkd: () => techId ? $('#techFiles').click() : $('#fileEkkd').click(),
+  importEkkd: () => { if (!techId) $('#fileEkkd').click(); },
   demoKitchen: async () => {
     if (project.modules.length && !confirm('Открыть «Кухня Самолет (пример)»? Текущий проект можно вернуть через ?.')) return;
     try {
@@ -2315,9 +2411,11 @@ const actions = {
   csv: () => download(`${safeName()}_spec.csv`, specToCSV(computeSpec(project, build)), 'text/csv'),
   onec: () => download(`${safeName()}_1c.json`, JSON.stringify(specTo1C(project, computeSpec(project, build)), null, 1), 'application/json'),
 };
-document.querySelectorAll('[data-act]').forEach((b) => b.onclick = () => actions[b.dataset.act]());
+document.querySelectorAll('[data-act]').forEach((b) => b.onclick = () => {
+  if (currentUser() && !b.hasAttribute('data-denied')) actions[b.dataset.act]();
+});
 $('#fileOpen').onchange = async (e) => {
-  const f = e.target.files[0]; if (!f) return;
+  const f = e.target.files[0]; if (!f || techId || !hasPermission(currentUser(), 'projectFiles')) return;
   try { commit(); project = migrateProject(JSON.parse(await f.text())); sel = { moduleId: null, panelKey: null, fixtureId: null }; refresh(); log(`Открыт ${f.name}`, 'ok'); }
   catch (err) { log('Не удалось открыть: ' + err.message, 'err'); }
   e.target.value = '';
@@ -2325,7 +2423,7 @@ $('#fileOpen').onchange = async (e) => {
 
 $('#fileEkkd').onchange = async (e) => {
   const f = e.target.files[0];
-  if (!f) return;
+  if (!f || techId || !hasPermission(currentUser(), 'importRoom')) return;
   try {
     if (project.modules.length || project.fixtures.length || (project.room?.openings || []).length) {
       if (!confirm('Создать новый проект из eKKD? Текущая сцена будет заменена (можно отменить ↶).')) {
@@ -2459,13 +2557,11 @@ document.querySelectorAll('#tab-brief select, #tab-brief input, #tab-brief texta
 $('#brShape').addEventListener('change', syncBriefShape);
 
 $('#brCopy').onclick = async () => {
-  const text = refreshBriefPreview();
-  try {
-    await navigator.clipboard.writeText(text);
+  refreshBriefPreview();
+  if (await copyTextFrom($('#brPreview'))) {
     log('Промпт скопирован — вставьте в чат ИИ (Ctrl+V)', 'ok');
-  } catch {
-    $('#brPreview').select();
-    log('Не удалось в буфер — выделите превью и скопируйте вручную (Ctrl+C)', 'err');
+  } else {
+    log('Промпт выделен. Нажмите Ctrl+C, чтобы скопировать.', 'warn');
   }
 };
 $('#brDownload').onclick = () => {
@@ -2756,6 +2852,7 @@ function shiftRoomContents(dx, dz) {
   (project.modules || []).forEach(mv);
   (project.fixtures || []).filter((f) => !f.moduleId).forEach(mv);
   project.countertops.forEach(mv);
+  (project.cornices || []).forEach(mv);
   (project.room.obstacles || []).forEach(mv);
   (project.room.ceiling?.samples || []).forEach(mv);
   log(`Содержимое комнаты сдвинуто вместе с планом (${dx}, ${dz} мм)`, 'info');
@@ -2897,6 +2994,28 @@ function renderPlanEditor() {
   }
 }
 
+function startOutlinePlacement(type, name, p) {
+  placeEntry = { type, name, p };
+  viewer.placeRot = 0;
+  viewer.setMode('place');
+  viewer.previewAtPointer();
+  updateModeBadge();
+  log(`Постановка «${name}»: клик по сцене. Esc — отмена.`, 'ok');
+}
+
+const outlineConstructions = new Map([
+  ...['outline_wall', 'outline_base', 'outline_tall'].map((type) => [type, {
+    type,
+    title: MODULE_TYPES[type].title,
+    p: { ...MODULE_TYPES[type].p, ...(type !== 'outline_wall' && { legHeight: 100, plinth: 100 }) },
+  }]),
+  ['outline_corner_wall', { type: 'outline_wall', title: 'Верхний угловой габарит',
+    p: { ...MODULE_TYPES.outline_wall.p, width: 950, depth: 350, corner: { side: 'right', offset: 600, width: 50, depth: 50 } } }],
+  ['outline_corner_base', { type: 'outline_base', title: 'Нижний угловой габарит',
+    p: { ...MODULE_TYPES.outline_base.p, width: 1000, legHeight: 100, plinth: 100,
+      corner: { side: 'left', offset: 400, width: 40, depth: 90 } } }],
+]);
+
 function renderConstructionsLib() {
   const el = document.querySelector('#constructionsLib');
   if (!el || !CONSTRUCTION_CATALOG) return;
@@ -2906,23 +3025,17 @@ function renderConstructionsLib() {
       <div class="ctor-ico">${(CTOR_ICONS && CTOR_ICONS[c.id]) || ''}</div>
       <div class="ctor-title">${c.title}</div>
       <div class="muted">${c.kind === 'opening' ? `${c.width}×${c.height}` : `${c.w}×${c.d}`}</div>
-    </button>`).join('') + (techId ? ['outline_wall', 'outline_base', 'outline_tall'] : []).map((type) => {
-      const def = MODULE_TYPES[type];
-      return `<button type="button" class="ctor-card" data-outline="${type}">
-        <div class="ctor-title">${def.title}</div>
-        <div class="muted">${def.p.width}×${def.p.height}×${def.p.depth}</div>
+  </button>`).join('') + (techId ? [...outlineConstructions] : []).map(([id, { type, title, p }]) => {
+      return `<button type="button" class="ctor-card" data-outline="${id}">
+        <div class="ctor-ico">${outlinePreview({ type, p })}</div>
+        <div class="ctor-title">${title}</div>
+        <div class="muted">${p.width}×${p.height}×${p.depth + (p.corner?.depth ?? 0)}</div>
+        ${p.legHeight && p.plinth ? `<div class="muted">Ножки и цоколь ${p.legHeight} мм</div>` : ''}
       </button>`;
     }).join('');
   el.querySelectorAll('[data-outline]').forEach((node) => {
-    node.onclick = () => {
-      const type = node.dataset.outline;
-      placeEntry = { type, name: MODULE_TYPES[type].title };
-      viewer.placeRot = 0;
-      viewer.setMode('place');
-      viewer.previewAtPointer();
-      updateModeBadge();
-      log(`Постановка «${placeEntry.name}»: клик по сцене. Esc — отмена.`, 'ok');
-    };
+    const { type, title, p } = outlineConstructions.get(node.dataset.outline);
+    node.onclick = () => startOutlinePlacement(type, title, structuredClone(p));
   });
   el.querySelectorAll('[data-ctor]').forEach((node) => {
     node.onclick = () => {
@@ -2989,7 +3102,9 @@ function duplicateSelection() {
     startPlaceFixture({ ...def, id: type }, structuredClone(source));
   } else if (top) startNewCountertop(top);
   else if (module) {
-    placeEntry = { type: module.type, name: moduleTitle(module), p: module.p, mat: module.mat, copy: structuredClone(module) };
+    const copy = structuredClone(module);
+    delete copy.ekkdLabelNumber;
+    placeEntry = { type: module.type, name: moduleTitle(module), p: module.p, mat: module.mat, copy };
     viewer.setMode('place');
     viewer.placeRot = +module.rot || 0;
     updateModeBadge();
@@ -3029,8 +3144,9 @@ function placeSurfaceObject(data, pose) {
   } else if (kind === 'countertop') {
     const id = '__top_' + newId();
     const a = localToWorld({ x, z, rot }, -w / 2, 0, -d / 2);
-    const { width, depth, thickness, mat, name } = source;
-    project.countertops.push({ id, x: round(a.x), z: round(a.z), elev: round(bottom), rot, width, depth, thickness, mat, name, moduleIds: [] });
+    const { width, depth, thickness, mat, name, ekkd } = source;
+    project.countertops.push({ id, x: round(a.x), z: round(a.z), elev: round(bottom), rot, width, depth, thickness, mat, name,
+      moduleIds: [], ...(ekkd ? { ekkd: structuredClone(ekkd) } : {}) });
     sel = { ...emptySel(), moduleId: id };
   } else {
     const created = newObject ? createFixture('userobj') : null;

@@ -1,7 +1,8 @@
 import { onPublicPages, previewAuth } from './publicPreview.js?v=20261207d';
+import { DEFAULT_ROLES, hasPermission } from './access.js?v=20261208';
 
-const roleNames = { admin: 'администратор', user: 'пользователь', tech: 'техменеджер' };
 let session = null;
+export { hasPermission };
 
 export async function authRequest(path, method = 'GET', body) {
   if (onPublicPages) return previewAuth(path, method, body);
@@ -29,8 +30,13 @@ export async function getSession() {
   return session;
 }
 
-export const canAccessOrders = (user) => user?.role === 'admin' || user?.role === 'tech';
-export const homePage = (user) => user?.role === 'tech' ? 'tech.html' : 'index.html';
+export const canAccessOrders = (user) => hasPermission(user, 'orders');
+export function homePage(user) {
+  if (hasPermission(user, 'constructor')) return 'index.html';
+  if (canAccessOrders(user)) return 'tech.html';
+  if (user?.role === 'admin') return 'admin.html';
+  return 'index.html';
+}
 export const currentUser = () => session;
 
 export async function logout() {
@@ -44,7 +50,22 @@ export async function requireAuth({ expectedLogin, notice = '', accept = () => t
   const feedback = form.querySelector('#authError');
   const login = form.querySelector('#authLogin');
   const password = form.querySelector('#authPassword');
+  const setup = form.querySelector('#authSetPassword');
+  const newPassword = form.querySelector('#authNewPassword');
+  const repeat = form.querySelector('#authRepeatPassword');
+  const cancel = form.querySelector('#authCancelSetup');
   const button = form.querySelector('button[type="submit"]');
+  let code = '';
+  function setPasswordMode(active) {
+    setup.hidden = setup.disabled = !active;
+    password.closest('label').hidden = password.disabled = active;
+    login.readOnly = !!expectedLogin || active;
+    button.textContent = active ? 'Установить пароль и войти' : 'Войти';
+    if (!active) {
+      code = '';
+      newPassword.value = repeat.value = '';
+    }
+  }
   const unlock = () => {
     login.readOnly = false;
     overlay.hidden = true;
@@ -56,11 +77,17 @@ export async function requireAuth({ expectedLogin, notice = '', accept = () => t
     const user = await getSession();
     if (user && (!expectedLogin || user.login === expectedLogin) && accept(user)) return unlock();
   } catch (error) { feedback.textContent = error.message; }
-  login.readOnly = !!expectedLogin;
+  setPasswordMode(false);
   if (expectedLogin) login.value = expectedLogin;
   overlay.hidden = false;
   document.body.classList.add('auth-locked');
   (expectedLogin ? password : login).focus();
+  cancel.onclick = () => {
+    if (button.disabled) return;
+    setPasswordMode(false);
+    feedback.textContent = '';
+    password.focus();
+  };
   return new Promise((resolve) => {
     form.onsubmit = async (event) => {
       event.preventDefault();
@@ -68,12 +95,28 @@ export async function requireAuth({ expectedLogin, notice = '', accept = () => t
       button.disabled = true;
       feedback.textContent = '';
       try {
-        session = await authRequest('session', 'POST', { login: expectedLogin || login.value, password: password.value });
+        const username = expectedLogin || login.value;
+        if (code && newPassword.value !== repeat.value) {
+          repeat.focus();
+          throw new Error('Введённые пароли не совпадают');
+        }
+        const response = code
+          ? await authRequest('session/activate', 'POST', { login: username, password: newPassword.value, code })
+          : await authRequest('session', 'POST', { login: username, password: password.value });
+        if (response.setupPassword) {
+          code = password.value;
+          password.value = '';
+          setPasswordMode(true);
+          newPassword.focus();
+          return;
+        }
+        session = response;
         if (!accept(session)) {
           await logout();
           throw new Error('У вашей роли нет доступа к этому разделу');
         }
         form.reset();
+        setPasswordMode(false);
         form.onsubmit = null;
         resolve(unlock());
       } catch (error) {
@@ -83,14 +126,34 @@ export async function requireAuth({ expectedLogin, notice = '', accept = () => t
   });
 }
 
+export function applyPermissionVisibility(user = session) {
+  document.querySelectorAll('[data-permission]').forEach((node) => {
+    const allowed = node.dataset.permission.split(/\s+/).every((key) => hasPermission(user, key));
+    node.toggleAttribute('data-denied', !allowed);
+  });
+  const active = document.querySelector('.tab.active');
+  if (active && getComputedStyle(active).display === 'none') {
+    const next = [...document.querySelectorAll('.tab:not([hidden]):not([data-denied])')]
+      .find((tab) => getComputedStyle(tab).display !== 'none');
+    if (next) next.click();
+    else {
+      active.classList.remove('active');
+      active.setAttribute('aria-selected', 'false');
+      document.querySelector(`#tab-${active.dataset.tab}`)?.classList.remove('active');
+    }
+  }
+}
+
 export function bindAuthChrome(user = session, { confirmLogout, onLogout } = {}) {
   const label = document.querySelector('#authUserLabel');
   const out = document.querySelector('#authLogout');
   const admin = document.querySelector('#authAdminLink');
   const orders = document.querySelector('#authOrdersLink');
-  if (label) label.textContent = user ? `${user.name || user.login} (${roleNames[user.role]})` : '';
+  if (label) label.textContent = user
+    ? `${user.name || user.login} (${user.roleName || DEFAULT_ROLES.find((role) => role.id === user.role)?.name || user.role})` : '';
   if (admin) admin.hidden = user?.role !== 'admin';
   if (orders) orders.hidden = !canAccessOrders(user);
+  applyPermissionVisibility(user);
   if (out) {
     out.hidden = !user;
     out.onclick = async () => {

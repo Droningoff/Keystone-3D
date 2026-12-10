@@ -1,6 +1,6 @@
-import { techDownloadLink, techJson, techRequest, techOrder, TECH_STATUSES } from './techApi.js?v=20261207d';
-import { ekkdScenes, projectFromEkkd } from './ekkd.js?v=20261204h';
-import { bindAuthChrome, canAccessOrders, currentUser, requireAuth } from './auth.js?v=20261207d';
+import { techJson, techRequest, techOrder, TECH_STATUSES } from './techApi.js?v=20261207e';
+import { ekkdScenes, parseEkkd, projectFromEkkd } from './ekkd.js?v=20261210c';
+import { bindAuthChrome, currentUser, hasPermission, requireAuth } from './auth.js?v=20261208';
 
 export async function setupTechEditor(orderId, editor) {
   const api = techOrder(orderId);
@@ -12,7 +12,7 @@ export async function setupTechEditor(orderId, editor) {
     else {
       document.body.textContent = error.message + ' ';
       const link = document.createElement('a');
-      link.href = 'tech.html';
+      link.href = `tech.html?${new URLSearchParams({ order: orderId })}`;
       link.textContent = 'К заказам';
       document.body.append(link);
     }
@@ -21,16 +21,14 @@ export async function setupTechEditor(orderId, editor) {
 
   const $ = (id) => document.getElementById(id);
   const order = details.order;
-  const dialog = $('techSources');
   const logoutDialog = $('techLogoutConfirm');
   const login = currentUser().login;
+  const allowed = (key) => hasPermission(currentUser(), key);
   let work = details.work;
-  let selected = null;
   let pending = false;
   let fingerprint;
-  let importRequest = 0;
   let reauth;
-  const stateFields = ['techFiles', 'techSave', 'techExport', 'techAttach'];
+  const stateFields = ['techSave', 'techExport', 'techAttach'];
 
   const isDirty = () => fingerprint !== JSON.stringify(editor.project());
 
@@ -43,15 +41,12 @@ export async function setupTechEditor(orderId, editor) {
 
   function signInAgain() {
     if (!reauth) {
-      const reopenFiles = dialog.open;
-      if (reopenFiles) dialog.close();
       reauth = requireAuth({
         expectedLogin: login,
         notice: 'Сессия завершена. Войдите снова, чтобы продолжить работу с этой сценой.',
-        accept: canAccessOrders,
+        accept: (user) => hasPermission(user, 'orders') && hasPermission(user, 'orderScene'),
       }).then(() => {
         display('Вход выполнен. Повторите действие.');
-        if (reopenFiles) dialog.showModal();
       }).finally(() => { reauth = null; });
     }
     return reauth;
@@ -73,100 +68,130 @@ export async function setupTechEditor(orderId, editor) {
   }
 
   async function save() {
+    if (!allowed('orderSave')) throw new Error('Ваша роль может редактировать сцену только для просмотра');
     const snapshot = JSON.stringify(editor.project());
     work = await techJson(api + '/scene', 'PUT', { project: JSON.parse(snapshot), revision: work.revision });
     fingerprint = snapshot;
     display();
   }
 
-  function showFileGroups() {
-    const list = $('techSourceFiles');
-    list.replaceChildren();
-    for (const [group, label] of [['scan', 'Сканфайлы'], ['incoming', 'Входящие файлы']]) {
-      const title = document.createElement('h3');
-      title.textContent = label;
-      const ul = document.createElement('ul');
-      list.append(title, ul);
-      const files = details.files.filter((file) => file.group === group);
-      if (details.fileErrors?.includes(group) || !files.length) {
-        const li = document.createElement('li');
-        li.textContent = details.fileErrors?.includes(group) ? 'Папка временно недоступна. Можно продолжить работу со сценой.' : 'Файлов нет';
-        ul.append(li);
-      }
-      for (const file of files) {
-        const li = document.createElement('li');
-        const download = document.createElement('a');
-        techDownloadLink(download, api + '/files/' + encodeURIComponent(file.id), file.name,
-          (text) => { $('techImportMessage').textContent = text; });
-        download.textContent = file.relativePath || file.name;
-        li.append(download);
-        if (/\.ekkd$/i.test(file.name)) {
-          const button = document.createElement('button');
-          button.type = 'button';
-          button.textContent = 'Импорт';
-          button.onclick = async () => {
-            const check = ++importRequest;
-            $('techImportFields').hidden = true;
-            $('techImportMessage').textContent = 'Чтение ' + file.name;
-            try {
-              const text = await (await techRequest(api + '/files/' + encodeURIComponent(file.id))).text();
-              const variants = ekkdScenes(text);
-              if (check !== importRequest) return;
-              selected = { text, name: file.name, variants };
-              const select = $('techVariant');
-              select.replaceChildren(...variants.map(({ index, modules }) => new Option(
-                `${index ? 'Дополнительная сцена' : 'Основная сцена'} · записей мебели: ${modules}`, index,
-              )));
-              select.value = String(variants.find((variant) => variant.modules)?.index ?? 0);
-              $('techVariantLabel').hidden = variants.length < 2;
-              $('techImportFields').hidden = false;
-              $('techImportMessage').textContent = file.name;
-            } catch (error) {
-              if (check !== importRequest) return;
-              if (error.status === 401) {
-                await signInAgain();
-                $('techImportMessage').textContent = 'Нажмите «Импорт» ещё раз.';
-              } else $('techImportMessage').textContent = error.message;
-            }
-          };
-          li.append(' ', button);
+  const fileText = async (file) => (await techRequest(api + '/files/' + encodeURIComponent(file.id))).text();
+
+  async function importScene(fileId, withModules, sceneIndex) {
+    if (!allowed('orderFiles')) throw new Error('У вашей роли нет доступа к файлам заказа');
+    const file = details.files.find((entry) => entry.id === fileId && /\.ekkd$/i.test(entry.name));
+    if (!file) throw new Error('Файл eKKD не найден в заказе');
+    const text = await fileText(file);
+    const { project, meta } = projectFromEkkd(text, file.name, { withModules, sceneIndex });
+    project.name = `Заказ ${order.number}`;
+    project.settings.sourceEkkdId = file.id;
+    project.settings.sourceEkkdScene = meta.sceneIndex;
+    editor.replace(project);
+    const countertopText = withModules ? `, столешниц: ${project.countertops.length}` : '';
+    editor.log(`eKKD · ${meta.verts} вершин, ${meta.openings} проёмов, ${meta.modules} габаритов${countertopText}`, 'ok');
+    if (meta.skippedModules.length) editor.log(
+      'Пропущены габариты с неполными размерами или неподдерживаемым поворотом: ' + meta.skippedModules.join(', '), 'warn',
+    );
+  }
+
+  async function restoreCornerTransitions() {
+    const saved = editor.project();
+    if (!saved.settings?.sourceEkkd || saved.settings.fittedEkkdCorners || !allowed('orderFiles')) return;
+    const legacy = saved.modules.filter((m) => m.ekkdLabelNumber && (m.p.corner || /углов.*переход/iu.test(m.name)));
+    if (!legacy.length) return;
+    const sameCorner = (a, b) => ['side', 'width', 'offset', 'depth'].every((key) => a?.[key] === b?.[key]);
+    const { sourceEkkd, sourceEkkdId, sourceEkkdScene } = saved.settings;
+    const files = details.files.filter((file) => sourceEkkdId ? file.id === sourceEkkdId : file.name === sourceEkkd);
+    if (!files.length) return;
+    const matches = new Map(legacy.map((m) => [m.id, new Map()]));
+    for (const file of files) {
+      const text = await fileText(file);
+      for (const { index, modules } of ekkdScenes(text)) {
+        if (!modules || (sourceEkkdScene != null && index !== sourceEkkdScene)) continue;
+        const { modules: source, previousCorners } = parseEkkd(text, { withModules: true, sceneIndex: index });
+        for (const m of legacy) {
+          for (const candidate of source) {
+            if (candidate.ekkdLabelNumber !== m.ekkdLabelNumber || candidate.name !== m.name || candidate.type !== m.type
+              || candidate.p.width !== m.p.width || candidate.p.depth !== m.p.depth) continue;
+            const corner = candidate.p.corner;
+            const previous = previousCorners.get(candidate.id);
+            const canRestore = corner && (!m.p.corner || sameCorner(m.p.corner, previous));
+            const result = canRestore ? corner : m.p.corner;
+            matches.get(m.id).set(JSON.stringify(result ?? null), result);
+          }
         }
-        ul.append(li);
       }
+    }
+    if (isDirty() || editor.project() !== saved) return;
+    const updated = structuredClone(saved);
+    let restored = 0;
+    for (const m of updated.modules) {
+      const options = matches.get(m.id);
+      if (options?.size !== 1) continue;
+      const [corner] = options.values();
+      if (!corner || sameCorner(m.p.corner, corner)) continue;
+      m.p.corner = corner;
+      restored++;
+    }
+    if (restored) {
+      updated.settings.fittedEkkdCorners = true;
+      editor.replace(updated);
+      editor.log(`Уточнены переходные уголки из eKKD: ${restored}. Сохраните сцену для записи изменений.`, 'ok');
     }
   }
 
-  function importScene(withModules) {
-    if (!selected || !confirmReplace()) return;
-    try {
-      const sceneIndex = Number($('techVariant').value);
-      const { project, meta } = projectFromEkkd(selected.text, selected.name, { withModules, sceneIndex });
-      project.name = `Заказ ${order.number}`;
-      editor.replace(project);
-      dialog.close();
-      editor.log(`eKKD · ${meta.verts} вершин, ${meta.openings} проёмов, ${meta.modules} габаритов`, 'ok');
-      if (meta.skippedModules.length) editor.log(
-        'Пропущены габариты с неполными размерами или неподдерживаемым поворотом: ' + meta.skippedModules.join(', '), 'warn',
-      );
-    } catch (error) { $('techImportMessage').textContent = error.message; }
-  }
+  const orderQuery = new URLSearchParams({ order: orderId });
+  const ordersUrl = `tech.html?${orderQuery}`;
+  const checklistButton = $('techChecklist');
+  const checklistUrl = `checklist.html?${orderQuery}`;
+  checklistButton.hidden = Boolean(currentUser().preview);
 
-  $('techFiles').onclick = () => { if (!dialog.open) dialog.showModal(); };
-  $('techDraw').onclick = () => {
-    if (!confirmReplace()) return;
-    dialog.close();
-    editor.newScene(order.number);
+  function leaveScene(href, title) {
+    if (pending) {
+      display('Дождитесь завершения операции перед переходом.');
+      return;
+    }
+    const go = () => {
+      window.removeEventListener('beforeunload', protectDraft);
+      location.assign(href);
+    };
+    if (!isDirty()) {
+      go();
+      return;
+    }
+    const dialog = $('techLeaveConfirm');
+    if (dialog.open) return;
+    $('techLeaveTitle').textContent = title;
+    dialog.onsubmit = (submitEvent) => {
+      submitEvent.preventDefault();
+      const choice = submitEvent.submitter?.value;
+      dialog.close();
+      if (choice === 'discard') go();
+      if (choice === 'save') run(async () => {
+        await save();
+        if (isDirty()) throw new Error('Сцена изменилась во время сохранения. Повторите переход.');
+        go();
+      });
+    };
+    dialog.showModal();
+  }
+  $('techBackToOrders').onclick = () => leaveScene(ordersUrl, 'Вернуться к заказам?');
+  document.querySelector('[data-act="importEkkd"]').onclick = () => {
+    if (allowed('orderFiles')) leaveScene(`${ordersUrl}&view=files`, 'Перейти к файлам заказа?');
   };
-  $('techRoomOnly').onclick = () => importScene(false);
-  $('techRoomModules').onclick = () => importScene(true);
+  checklistButton.onclick = () => leaveScene(checklistUrl, 'Перейти к чек-листу?');
   $('techSave').onclick = () => run(save);
   $('techExport').onclick = () => run(async () => {
+    if (!allowed('orderExport')) return;
     if (!editor.verifyExport()) return;
-    await save();
-    if (isDirty()) throw new Error('Сцена изменилась во время сохранения. Повторите выгрузку.');
+    if (allowed('orderSave')) {
+      await save();
+      if (isDirty()) throw new Error('Сцена изменилась во время сохранения. Повторите выгрузку.');
+    }
     editor.exportScene();
   });
   $('techAttach').onclick = () => {
+    if (!allowed('orderAttach')) return;
     if (!work.sceneRevision || isDirty()) {
       display('Сначала сохраните сцену и выгрузите скрипт для этой версии.');
       return;
@@ -176,7 +201,7 @@ export async function setupTechEditor(orderId, editor) {
   $('techBazisFile').onchange = (event) => {
     const file = event.target.files[0];
     event.target.value = '';
-    if (!file) return;
+    if (!file || !allowed('orderAttach')) return;
     run(async () => {
       if (isDirty()) throw new Error('Сцена изменилась. Сначала сохраните и выгрузите её.');
       const response = await techRequest(api + '/bazis', {
@@ -198,8 +223,6 @@ export async function setupTechEditor(orderId, editor) {
   document.body.classList.remove('auth-locked');
   $('techOrderTitle').textContent = `Заказ ${order.number}`;
   $('techEditorBar').hidden = false;
-  showFileGroups();
-  if (!work.project) dialog.showModal();
   display();
   function protectDraft(event) {
     if (!isDirty()) return;
@@ -223,5 +246,20 @@ export async function setupTechEditor(orderId, editor) {
     onLogout: () => window.removeEventListener('beforeunload', protectDraft),
   });
   editor.onChange(display);
+  const selection = new URLSearchParams(location.search);
+  const file = selection.get('file');
+  const mode = selection.get('import');
+  const draw = selection.get('draw') === '1';
+  if (draw || (file && ['room', 'modules'].includes(mode))) {
+    history.replaceState(null, '', `index.html?${new URLSearchParams({ order: orderId })}`);
+    if (confirmReplace()) {
+      if (draw) editor.newScene(order.number);
+      else await run(() => importScene(file, mode === 'modules',
+        selection.has('scene') ? Number(selection.get('scene')) : undefined));
+    }
+  } else if (work.project) {
+    try { await restoreCornerTransitions(); }
+    catch (error) { editor.log('Не удалось восстановить переходные уголки из исходного eKKD: ' + error.message, 'warn'); }
+  }
   return true;
 }

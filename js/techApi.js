@@ -33,8 +33,8 @@ export function techDownloadLink(link, path, name, onError) {
   };
 }
 
-export async function techJson(path, method = 'GET', body) {
-  const options = { method };
+export async function techJson(path, method = 'GET', body, signal) {
+  const options = { method, signal };
   if (body !== undefined) {
     options.headers = { 'Content-Type': 'application/json' };
     options.body = JSON.stringify(body);

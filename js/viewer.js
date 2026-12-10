@@ -5,8 +5,9 @@ import { LineSegments2 } from 'three/addons/lines/LineSegments2.js';
 import { LineSegmentsGeometry } from 'three/addons/lines/LineSegmentsGeometry.js';
 import { LineMaterial } from 'three/addons/lines/LineMaterial.js';
 import { MATERIALS } from './catalog.js?v=20261028m';
-import { panelBox, localToWorld, worldToLocal, frontT, moduleRow, DEFAULT_EDGE_WIDTH, moduleWallClearance, moduleLocalSize, isOutlineModule } from './model.js?v=20261204h';
-import { buildFixtureMesh, FIXTURE_CATALOG, SINK_RIM, fixtureDims, fixtureCenter } from './fixtures.js?v=20261204b';
+import { panelBox, localToWorld, worldToLocal, frontT, moduleRow, DEFAULT_EDGE_WIDTH, moduleWallClearance, moduleLocalSize, moduleTransition, isOutlineModule } from './model.js?v=20261210b';
+import { buildFixtureMesh, FIXTURE_CATALOG, fixtureDims, fixtureCenter } from './fixtures.js?v=20261204b';
+import { corniceSection, countertopBorders, countertopPlan, edgeStrips, moduleCornices, outlineSupports } from './sceneParts.js?v=20261210c';
 import { WALL_BY_ID } from './walls.js?v=20261110a';
 import {
   roomOutline, roomWallSegments, roomBounds, isAdvanced, ensureAdvancedFields,
@@ -132,6 +133,7 @@ export class Viewer {
 
     this.roomGroup = new THREE.Group();
     this.roomEdgeGroup = new THREE.Group(); // окантовка отдельно — видна и в режиме «В линиях»
+    this.wallLetterGroup = new THREE.Group();
     this.furnGroup = new THREE.Group();
     this.countertopGroup = new THREE.Group();
     this.fixGroup = new THREE.Group();
@@ -148,7 +150,7 @@ export class Viewer {
     this.tapeMode = false;
     this.tapePending = null; // THREE.Vector3 | null
     this.scene.add(
-      this.roomGroup, this.roomEdgeGroup, this.furnGroup, this.countertopGroup, this.fixGroup, this.ghostGroup,
+      this.roomGroup, this.roomEdgeGroup, this.wallLetterGroup, this.furnGroup, this.countertopGroup, this.fixGroup, this.ghostGroup,
       this.dockGroup, this.measureGroup, this.moduleDimGroup, this.moduleWallGapGroup, this.wallHandleGroup, this.wallHandleBaseGroup,
       this.fixHandleGroup, this.ctorLineGroup, this.tapeGroup,
     );
@@ -838,8 +840,8 @@ export class Viewer {
   }
 
   /** В режиме видимых контуров белые поверхности заслоняют скрытые рёбра. */
-  _lineFillMat() {
-    if (this.lineMode === 'visible') {
+  _lineFillMat(ghost = false) {
+    if (this.lineMode === 'visible' && !ghost) {
       return new THREE.MeshBasicMaterial({
         color: 0xffffff, side: THREE.DoubleSide,
         polygonOffset: true, polygonOffsetFactor: 1, polygonOffsetUnits: 1,
@@ -959,7 +961,7 @@ export class Viewer {
 
   setFixturesVisible(v) {
     this._fixturesWanted = !!v;
-    if (!this.lineMode) this.fixGroup.visible = !!v;
+    this._applyFixtureVisibility();
   }
 
   // Стены: в режиме auto прячутся те, что стоят между камерой и центром комнаты
@@ -1036,8 +1038,8 @@ export class Viewer {
     this.wallGroups = {};
     this.ctorObstacleMeshes = new Map();
     this.ctorOpeningMeshes = new Map();
-    this.wallLetterGroup = new THREE.Group();
-    g.add(this.wallLetterGroup);
+    for (const label of this.wallLetterGroup.children) label.element.remove();
+    this.wallLetterGroup.clear();
     const L = room.length, D = room.depth, H = room.height;
     const floorMat = new THREE.MeshStandardMaterial({ color: room.floorColor || 0xcfc6b8, roughness: 0.9 });
     const wallMat = new THREE.MeshStandardMaterial({ color: room.wallColor || 0xf6f4f0, roughness: 0.95, side: THREE.DoubleSide });
@@ -1301,6 +1303,7 @@ export class Viewer {
   }
 
   setModuleNumbersVisible(visible) {
+    if (this.room) this.room.showModuleNumbers = !!visible;
     for (const group of this.modGroups.values()) {
       const badge = group.getObjectByName('moduleBadge');
       if (badge) badge.visible = visible;
@@ -1315,17 +1318,18 @@ export class Viewer {
       if (wg) wg.visible = L.walls !== false && (this.room?.show || 'auto') !== 'floor' && (this.room?.show || 'auto') !== 'hide';
     }
     if (this.furnGroup) this.furnGroup.visible = L.furniture !== false;
-    if (this.moduleDimGroup) this.moduleDimGroup.visible = L.furniture !== false;
+    if (this.moduleDimGroup) this.moduleDimGroup.visible = L.furniture !== false && this.moduleDimGroup.children.length > 0;
     this.moduleWallGapGroup.visible = L.furniture !== false;
-    if (this.fixGroup) {
-      const wantFix = this._fixturesWanted !== false;
-      this.fixGroup.visible = wantFix && (L.appliances !== false || L.communications !== false);
-      this.fixGroup.traverse((o) => {
-        const kind = o.userData?.fixtureKind;
-        if (!kind) return;
-        if (kind === 'socket' || kind === 'vent' || kind === 'pipe') o.visible = L.communications !== false;
-        else o.visible = L.appliances !== false;
-      });
+    this._applyFixtureVisibility();
+  }
+
+  _applyFixtureVisibility() {
+    if (!this.fixGroup) return;
+    const { appliances = true, communications = true } = this.layers || {};
+    this.fixGroup.visible = this._fixturesWanted !== false && (appliances || communications);
+    for (const o of this.fixGroup.children) {
+      const { fixtureKind } = o.userData;
+      o.visible = ['socket', 'vent', 'pipe'].includes(fixtureKind) ? communications : appliances;
     }
   }
 
@@ -2399,7 +2403,6 @@ export class Viewer {
       const mid = m.id;
       const badge = this.modGroups.get(mid)?.getObjectByName('moduleBadge');
       if (badge) {
-        badge.element.textContent = showW ? String(it.index) : `${it.index} · ${m.p.width}`;
         badge.position.set(W / 2, showW || showD ? top - Math.min(70, H / 2) : top + 60, front);
       }
       if (showW) {
@@ -2894,26 +2897,67 @@ export class Viewer {
       const lines = this.lineMode;
       if (isOutlineModule(m)) {
         const { w, h, d, elev } = moduleLocalSize(m);
-        const geometry = new THREE.BoxGeometry(w, h, d);
+        const { legs, plinth, lift } = outlineSupports(m);
+        const geometry = new THREE.BoxGeometry(w, h - lift, d);
         const material = lines ? this._lineFillMat() : new THREE.MeshStandardMaterial({
           color: modSel ? 0x4e88b3 : issueMods.has(mid) ? 0xc46f63 : 0x88a8b7,
           roughness: 0.8,
         });
         const mesh = new THREE.Mesh(geometry, material);
-        mesh.position.set(w / 2, elev + h / 2, d / 2);
+        mesh.position.set(w / 2, elev + lift + (h - lift) / 2, d / 2);
         mesh.userData = { moduleId: mid, pick: true };
         mesh.add(new THREE.LineSegments(new THREE.EdgesGeometry(geometry), lines ? this._lineEdgeMat()
           : new THREE.LineBasicMaterial({ color: 0x405e6c, transparent: true, opacity: 0.62 })));
         body.add(mesh);
+        const transition = moduleTransition(m);
+        if (transition) {
+          const partGeometry = new THREE.BoxGeometry(transition.w, h - lift, transition.d);
+          const part = new THREE.Mesh(partGeometry, material);
+          part.name = 'Переходной уголок';
+          part.position.set(transition.x + transition.w / 2, mesh.position.y, transition.z + transition.d / 2);
+          part.userData = mesh.userData;
+          part.add(new THREE.LineSegments(new THREE.EdgesGeometry(partGeometry), mesh.children[0].material));
+          body.add(part);
+        }
+        if (legs.length) {
+          const legMaterial = lines ? this._lineFillMat()
+            : new THREE.MeshStandardMaterial({ color: 0x343b41, roughness: 0.8 });
+          for (const { x, z, radius, height } of legs) {
+            const legGeometry = new THREE.CylinderGeometry(radius, radius, height, 12);
+            const leg = new THREE.Mesh(legGeometry, legMaterial);
+            leg.position.set(x, elev + height / 2, z);
+            leg.name = 'outlineLeg';
+            leg.userData = { moduleId: mid, pick: true };
+            if (lines) leg.add(new THREE.LineSegments(new THREE.EdgesGeometry(legGeometry), this._lineEdgeMat()));
+            body.add(leg);
+          }
+        }
+        if (plinth) {
+          const panelGeometry = new THREE.BoxGeometry(w, plinth.height, plinth.depth);
+          const panelMaterial = lines ? this._lineFillMat()
+            : new THREE.MeshStandardMaterial({ color: modSel ? 0x466b89 : 0x53626b, roughness: 0.8 });
+          const panel = new THREE.Mesh(panelGeometry, panelMaterial);
+          panel.position.set(w / 2, elev + plinth.height / 2, plinth.z + plinth.depth / 2);
+          panel.name = 'outlinePlinth';
+          panel.userData = { moduleId: mid, pick: true };
+          if (lines) panel.add(new THREE.LineSegments(new THREE.EdgesGeometry(panelGeometry), this._lineEdgeMat()));
+          body.add(panel);
+        }
+        const cornices = moduleCornices(m);
+        if (cornices.length) {
+          const corniceMat = lines ? this._lineFillMat()
+            : new THREE.MeshStandardMaterial({ color: modSel ? 0x7dacc5 : 0x67796e, roughness: 0.7 });
+          for (const strip of cornices) body.add(this._corniceMesh(strip, corniceMat, mesh.userData));
+        }
       }
       for (const p of it.panels) {
-        if (p.role === 'front' && this.frontMode === 'hide' && !lines) continue;
+        if (p.role === 'front' && this.frontMode === 'hide') continue;
         const box = panelBox(p);
         const md = p.color != null ? p : (MATERIALS[p.mat] || { color: 0xcccccc });
-        const ghost = !lines && ((p.role === 'front' && this.frontMode === 'ghost') || !!p.glass);
+        const ghost = (p.role === 'front' && this.frontMode === 'ghost') || !!p.glass;
         const panelSel = modSel && sel.panelKey === p.key;
         const mat = lines
-          ? this._lineFillMat()
+          ? this._lineFillMat(ghost)
           : new THREE.MeshStandardMaterial({
             color: md.color, roughness: md.metal ? 0.35 : md.gloss ? 0.25 : 0.75, metalness: md.metal ? 0.7 : 0,
             transparent: ghost, opacity: ghost ? (p.glass ? 0.4 : 0.25) : 1, depthWrite: !ghost,
@@ -2925,7 +2969,7 @@ export class Viewer {
         }
 
         if (it.countertop) {
-          const geometry = this._countertopGeometry(box, m, fixtures);
+          const geometry = this._countertopGeometry(it.countertop, fixtures);
           const mesh = new THREE.Mesh(geometry, mat);
           mesh.name = 'countertop';
           mesh.castShadow = !lines;
@@ -2933,6 +2977,7 @@ export class Viewer {
           const outline = lines ? this._lineEdgeMat()
             : new THREE.LineBasicMaterial({ color: 0x2b2f36, transparent: true, opacity: 0.4 });
           mesh.add(new THREE.LineSegments(new THREE.EdgesGeometry(geometry), outline));
+          this._setCountertopBorders(mesh, it.countertop);
           body.add(mesh);
           continue;
         }
@@ -3093,10 +3138,10 @@ export class Viewer {
         if (mesh) body.add(mesh);
       }
 
-      if (!it.virtual && !lines) {
+      if (!it.virtual) {
         const div = document.createElement('div');
         div.className = 'mlabel' + (modSel ? ' sel' : '') + (issueMods.has(mid) ? ' err' : '');
-        div.textContent = `${it.index} · ${m.p.width}`;
+        div.textContent = String(it.number);
         const lab = new CSS2DObject(div);
         lab.name = 'moduleBadge';
         lab.visible = this.room?.showModuleNumbers !== false;
@@ -3106,6 +3151,20 @@ export class Viewer {
 
       (it.countertop ? this.countertopGroup : this.furnGroup).add(root);
       this.modGroups.set(mid, root);
+    }
+
+    if (build.cornices?.length) {
+      const material = this.lineMode ? this._lineFillMat()
+        : new THREE.MeshStandardMaterial({ color: 0x67796e, roughness: 0.7 });
+      for (const cornice of build.cornices) {
+        const root = new THREE.Group();
+        root.position.set(cornice.x, 0, cornice.z);
+        root.rotation.y = cornice.rot * Math.PI / 180;
+        for (const strip of edgeStrips(cornice.paths, cornice.elev, cornice.height, cornice.depth)) {
+          root.add(this._corniceMesh(strip, material));
+        }
+        this.furnGroup.add(root);
+      }
     }
 
     this.fixMeshes.clear();
@@ -3132,13 +3191,6 @@ export class Viewer {
       this.fixMeshes.set(f.id, mesh);
     }
     this._applyLayers();
-    // в «Линиях» коммуникации всегда видны (как каркас мебели), даже если roomGroup скрыт
-    if (this.lineMode) {
-      this.fixGroup.visible = true;
-      this.fixGroup.traverse((o) => {
-        if (o.userData?.fixtureKind) o.visible = true;
-      });
-    }
     this._rebuildDocks();
     this._rebuildFixtureHandles();
     this._rebuildCtorLineOverlay();
@@ -3707,42 +3759,68 @@ export class Viewer {
     return new THREE.Plane().setFromNormalAndCoplanarPoint(n, at);
   }
 
-  // Вырезы строятся в локальных координатах столешницы.
-  _countertopGeometry(box, root, fixtures) {
-    const holes = [];
-    for (const f of fixtures) {
-      const def = FIXTURE_CATALOG[f.type];
-      const hob = f.type === 'hob_60';
-      if (!hob && def?.kind !== 'sink') continue;
-      if (Math.abs(+f.elev - box.y2) > 5) continue;
-      const { w, d } = fixtureDims(f);
-      const hw = w / 2 - (hob ? 11 : SINK_RIM), hd = d / 2 - (hob ? 11 : SINK_RIM);
-      if (hw <= 0 || hd <= 0) continue;
-      const zCenter = hob ? d / 2 : 0;
-      const corners = [[-hw, -hd], [-hw, hd], [hw, hd], [hw, -hd]].map(([x, z]) => {
-        const world = localToWorld(f, x, 0, z + zCenter);
-        const { lx, lz } = worldToLocal(root, world.x, world.z);
-        return [lx, lz];
-      });
-      if (!corners.every(([x, z]) => x > box.x1 && x < box.x2 && z > box.z1 && z < box.z2)) continue;
-      holes.push(corners);
+  _countertopGeometry(top, fixtures) {
+    const { outline, holes } = countertopPlan(top, fixtures);
+    const { width, depth, thickness, elev } = top;
+    if (!top.ekkd && !holes.length) {
+      return new THREE.BoxGeometry(width, thickness, depth).translate(width / 2, elev + thickness / 2, depth / 2);
     }
-    const t = box.y2 - box.y1;
-    if (!holes.length) {
-      return new THREE.BoxGeometry(box.x2 - box.x1, t, box.z2 - box.z1)
-        .translate((box.x1 + box.x2) / 2, (box.y1 + box.y2) / 2, (box.z1 + box.z2) / 2);
-    }
-    const shape = new THREE.Shape();
-    shape.moveTo(box.x1, box.z1); shape.lineTo(box.x2, box.z1); shape.lineTo(box.x2, box.z2); shape.lineTo(box.x1, box.z2); shape.closePath();
-    for (const [first, ...rest] of holes) {
-      const h = new THREE.Path();
-      h.moveTo(...first);
-      for (const corner of rest) h.lineTo(...corner);
-      h.closePath();
-      shape.holes.push(h);
-    }
-    return new THREE.ExtrudeGeometry(shape, { depth: t, bevelEnabled: false })
+    return this._countertopExtrusion({ y1: elev, y2: elev + thickness }, outline, holes);
+  }
+
+  _countertopExtrusion(box, outline, holes) {
+    const trace = (path, [first, ...rest]) => {
+      path.moveTo(...first);
+      for (const point of rest) path.lineTo(...point);
+      path.closePath();
+      return path;
+    };
+    const shape = trace(new THREE.Shape(), outline);
+    shape.holes = holes.map((ring) => trace(new THREE.Path(), ring));
+    return new THREE.ExtrudeGeometry(shape, { depth: box.y2 - box.y1, bevelEnabled: false })
       .rotateX(Math.PI / 2).translate(0, box.y2, 0);
+  }
+
+  _setCountertopBorders(mesh, top) {
+    if (!top.ekkd?.borders?.length) return;
+    const previous = mesh.getObjectByName('countertopBorders');
+    if (previous) {
+      previous.traverse((part) => part.geometry?.dispose());
+      mesh.remove(previous);
+    }
+    const borders = new THREE.Group();
+    borders.name = 'countertopBorders';
+    for (const strip of countertopBorders(top)) {
+      borders.add(this._stripMesh(strip, mesh.material, 'countertopBorder', mesh.userData));
+    }
+    mesh.add(borders);
+  }
+
+  _stripMesh(strip, material, name, userData = {}) {
+    const { x, z, elev, width, height, depth, rot } = strip;
+    const geometry = new THREE.BoxGeometry(width, height, depth);
+    const mesh = new THREE.Mesh(geometry, material);
+    mesh.name = name;
+    mesh.userData = userData;
+    mesh.rotation.y = rot * Math.PI / 180;
+    mesh.position.set(x, elev + height / 2, z);
+    if (this.lineMode) mesh.add(new THREE.LineSegments(new THREE.EdgesGeometry(geometry), this._lineEdgeMat()));
+    return mesh;
+  }
+
+  _corniceMesh(strip, material, userData = {}) {
+    const shape = new THREE.Shape(corniceSection(strip).map(([z, y]) => new THREE.Vector2(z, y)));
+    shape.closePath();
+    const geometry = new THREE.ExtrudeGeometry(shape, { depth: strip.width, bevelEnabled: false });
+    geometry.rotateY(-Math.PI / 2);
+    geometry.translate(strip.width / 2, 0, 0);
+    const mesh = new THREE.Mesh(geometry, material);
+    mesh.name = 'cornice';
+    mesh.userData = userData;
+    mesh.rotation.y = strip.rot * Math.PI / 180;
+    mesh.position.set(strip.x, strip.elev, strip.z);
+    if (this.lineMode) mesh.add(new THREE.LineSegments(new THREE.EdgesGeometry(geometry), this._lineEdgeMat()));
+    return mesh;
   }
 
   _resizeCountertopPreview(id, base, patch) {
@@ -3750,13 +3828,13 @@ export class Viewer {
     const mesh = group?.getObjectByName('countertop');
     if (!mesh) return;
     const top = { ...base, ...patch };
-    const box = { x1: 0, x2: top.width, z1: 0, z2: top.depth, y1: top.elev, y2: top.elev + top.thickness };
-    const geometry = this._countertopGeometry(box, top, this.fixtures);
+    const geometry = this._countertopGeometry(top, this.fixtures);
     const outline = mesh.children[0];
     mesh.geometry.dispose();
     outline.geometry.dispose();
     mesh.geometry = geometry;
     outline.geometry = new THREE.EdgesGeometry(geometry);
+    this._setCountertopBorders(mesh, top);
     group.position.set(top.x, 0, top.z);
   }
 
@@ -4548,7 +4626,7 @@ export class Viewer {
           );
           fixBase = {
             x: +m.x, z: +m.z, rot: rotY, elev,
-            w, d, h, kind: 'module',
+            w, d, h, kind: 'module', outline: isOutlineModule(m),
           };
         }
       }
@@ -4920,33 +4998,15 @@ export class Viewer {
         const c0 = Math.cos(a0), s0 = Math.sin(a0);
         const ocx = +base.x + (+base.w || 0) * 0.5 * c0 + (+base.d || 0) * 0.5 * s0;
         const ocz = +base.z - (+base.w || 0) * 0.5 * s0 + (+base.d || 0) * 0.5 * c0;
-        if (axis === 'moveX') {
-          const dx = pt.x - (pr.start?.x ?? ocx);
-          const dz = pt.z - (pr.start?.z ?? ocz);
-          const along = dx * xAxis.x + dz * xAxis.z;
-          let nx = +base.x + along * xAxis.x;
-          let nz = +base.z + along * xAxis.z;
+        if (axis === 'moveX' || axis === 'moveZ' || axis === 'moveXZ') {
+          const direction = axis === 'moveX' ? xAxis : zAxis;
+          const delta = pt.clone().sub(pr.start).dot(direction);
+          const along = base.outline ? Math.round(delta / 10) * 10 : delta;
+          const nx = axis === 'moveXZ' ? base.x + Math.round(pt.x / 10) * 10 - ocx : base.x + along * direction.x;
+          const nz = axis === 'moveXZ' ? base.z + Math.round(pt.z / 10) * 10 - ocz : base.z + along * direction.z;
           const sn = this.h.snap?.(pr.fixHandle.id, nx, nz) || { x: nx, z: nz };
-          patch.x = Math.round(sn.x / 10) * 10;
-          patch.z = Math.round(sn.z / 10) * 10;
-        } else if (axis === 'moveZ') {
-          const dx = pt.x - (pr.start?.x ?? ocx);
-          const dz = pt.z - (pr.start?.z ?? ocz);
-          const along = dx * zAxis.x + dz * zAxis.z;
-          let nx = +base.x + along * zAxis.x;
-          let nz = +base.z + along * zAxis.z;
-          const sn = this.h.snap?.(pr.fixHandle.id, nx, nz) || { x: nx, z: nz };
-          patch.x = Math.round(sn.x / 10) * 10;
-          patch.z = Math.round(sn.z / 10) * 10;
-        } else if (axis === 'moveXZ') {
-          const ncx = Math.round(pt.x / 10) * 10;
-          const ncz = Math.round(pt.z / 10) * 10;
-          // pt — на полу у центра; переводим в угол модуля
-          let nx = ncx - (+base.w || 0) * 0.5 * c0 - (+base.d || 0) * 0.5 * s0;
-          let nz = ncz + (+base.w || 0) * 0.5 * s0 - (+base.d || 0) * 0.5 * c0;
-          const sn = this.h.snap?.(pr.fixHandle.id, nx, nz) || { x: nx, z: nz };
-          patch.x = Math.round(sn.x / 10) * 10;
-          patch.z = Math.round(sn.z / 10) * 10;
+          patch.x = base.outline ? sn.x : Math.round(sn.x / 10) * 10;
+          patch.z = base.outline ? sn.z : Math.round(sn.z / 10) * 10;
         } else if (axis === 'moveY') {
           const h = +base.h || 720;
           const cy = Math.round(pt.y / 10) * 10;
@@ -5538,9 +5598,10 @@ export class Viewer {
       const pose = this.h.previewModule?.(hit.point.x, hit.point.z, wall || null, hit.point.y, this.placeRot, edgeIndex);
       if (!pose) return;
       const { w, h, d, elev } = pose;
-      const center = localToWorld(pose, w / 2, elev + h / 2, d / 2);
-      const box = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), mat);
-      box.position.set(center.x, center.y, center.z);
+      const geometry = pose.outline ? this._countertopExtrusion({ y1: elev, y2: elev + h }, pose.outline, [])
+        : new THREE.BoxGeometry(w, h, d).translate(w / 2, elev + h / 2, d / 2);
+      const box = new THREE.Mesh(geometry, mat);
+      box.position.set(pose.x, 0, pose.z);
       box.rotation.y = (pose.rot * Math.PI) / 180;
       this.ghostGroup.add(box);
       return;

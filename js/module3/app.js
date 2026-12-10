@@ -1,6 +1,6 @@
 // Страница «Модуль v3». Кнопка в шапке сцены только открывает module3.html.
 // Логику конструктора модулей добавляет другой разработчик в этой ветке.
-import { gatePage } from '../authGate.js?v=20261207d';
+import { gatePage } from '../authGate.js?v=20261209';
 
 const root = document.getElementById('v3root');
 if (root) {
@@ -9,7 +9,7 @@ if (root) {
 
 (async () => {
   try {
-    await gatePage();
+    await gatePage({ modulePermission: 'module3' });
   } catch (e) {
     console.error(e);
   }

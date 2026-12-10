@@ -1,1 +1,1 @@
-#v3root { background: #eef1f4; }
+#v3root { background: var(--ui-paper); }

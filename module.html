@@ -3,8 +3,10 @@
 <head>
   <meta charset="utf-8">
   <title>Конструктор модуля — детали</title>
-  <link rel="stylesheet" href="css/app.css?v=20261207a">
-  <link rel="stylesheet" href="css/module.css?v=20261028n">
+  <link rel="icon" type="image/png" href="assets/keystone-3d-favicon.png">
+  <link rel="stylesheet" href="css/brand.css?v=20261210d">
+  <link rel="stylesheet" href="css/app.css?v=20261209">
+  <link rel="stylesheet" href="css/module.css?v=20261208">
   <script type="importmap">
   {
     "imports": {
@@ -15,9 +17,10 @@
   </script>
 </head>
 <body class="module-page auth-locked">
-  <header>
+  <header class="app-header">
+    <span class="app-brand"><span class="app-brand-symbol"><img src="assets/keystone-3d-header.png?v=20261209b" alt="" width="2172" height="724"></span><span>Keystone <span class="app-brand-accent">3D</span></span></span>
     <a class="btn-link" href="index.html?v=20261127g">← Сцена</a>
-    <a class="btn-link" href="module2.html?v=20261127g" title="Шаблоны и мебельные правила">Модуль v2</a>
+    <a class="btn-link" data-permission="module2" href="module2.html?v=20261127g" title="Шаблоны и мебельные правила">Модуль v2</a>
     <input id="modName" class="prj-name" value="Новый модуль" title="Имя модуля">
     <div class="spacer"></div>
     <span id="authUserLabel" class="auth-user"></span>
@@ -27,9 +30,9 @@
     <button type="button" id="btnTpl" title="Принудительно пересобрать из шаблона">Пересобрать</button>
     <button type="button" id="btnAddPanel">+ Деталь</button>
     <button type="button" id="btnDelPanel">Удалить деталь</button>
-    <button type="button" id="btnSaveJson">Сохранить JSON</button>
-    <button type="button" id="btnLoadJson">Открыть JSON</button>
-    <button type="button" id="btnBazis" class="primary">Выгрузить в Базис</button>
+    <button type="button" id="btnSaveJson" data-permission="projectFiles">Сохранить JSON</button>
+    <button type="button" id="btnLoadJson" data-permission="projectFiles">Открыть JSON</button>
+    <button type="button" id="btnBazis" data-permission="bazisExport" class="primary">Выгрузить в Базис</button>
     <input type="file" id="fileJson" accept=".json" hidden>
   </header>
 
@@ -103,6 +106,6 @@
     </aside>
   </main>
 
-  <script type="module" src="js/moduleCtor.js?v=20261207d"></script>
+  <script type="module" src="js/moduleCtor.js?v=20261209"></script>
 </body>
 </html>

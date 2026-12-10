@@ -1,5 +1,5 @@
 // Отчёт пригодности кухни: влезает ли гарнитур в помещение.
-import { isOutlineModule, moduleBox, moduleFootprint, moduleHitsObstacle, moduleLocalSize, moduleRow } from './model.js?v=20261204h';
+import { isOutlineModule, moduleBox, moduleFootprint, moduleHitsObstacle, moduleLocalSize, moduleNumbers, moduleRow, moduleTransition } from './model.js?v=20261208a';
 import {
   isAdvanced, ensureAdvancedFields, ceilingHeightAt, footprintInsideRoom,
   cornerAngleDeg, planAtHeight, roomBounds, isWallCorner, volumeFootprintInsideRoom,
@@ -17,13 +17,14 @@ export function validateFit(prj) {
   const angleTol = +(fit.angleTolDeg ?? 1);
   const yRef = +(room.yRef ?? 900);
   const mods = prj.modules || [];
+  const numbers = moduleNumbers(mods);
 
   if (isAdvanced(room)) ensureAdvancedFields(room);
 
   // 1. Габарит модулей vs контур + потолок
   mods.forEach((m, i) => {
     const b = moduleBox(m);
-    const n = i + 1;
+    const n = numbers[i];
     const corners = isOutlineModule(m) ? moduleFootprint(m) : [
       { x: b.x1, z: b.z1 }, { x: b.x2, z: b.z1 },
       { x: b.x1, z: b.z2 }, { x: b.x2, z: b.z2 },
@@ -86,7 +87,7 @@ export function validateFit(prj) {
         level: top > ch ? 'block' : 'warn',
         code: 'wall_cab',
         moduleId: m.id,
-        text: `Модуль ${i + 1} (верхний/высокий): верх ${Math.round(top)} мм, потолок ${Math.round(ch)} мм`,
+        text: `Модуль ${numbers[i]} (верхний/высокий): верх ${Math.round(top)} мм, потолок ${Math.round(ch)} мм`,
       });
     }
   });
@@ -105,8 +106,8 @@ export function validateFit(prj) {
   for (const [rot, list] of byRot) {
     let maxDepth = 0;
     for (const m of list) {
-      const { d } = moduleLocalSize(m);
-      if (d > maxDepth) maxDepth = d;
+      const depth = moduleLocalSize(m).d + (moduleTransition(m)?.d || 0);
+      if (depth > maxDepth) maxDepth = depth;
     }
     // ряд у стены: доступный проход ≈ поперечный размер комнаты − глубина ряда
     const across = (rot === 0 || rot === 180) ? roomD : roomW;
@@ -134,7 +135,7 @@ export function validateFit(prj) {
           level: 'block',
           code: 'obstacle',
           moduleId: mods[i].id,
-          text: `Модуль ${i + 1} пересекается с препятствием «${ob.name || 'короб'}»`,
+          text: `Модуль ${numbers[i]} пересекается с препятствием «${ob.name || 'короб'}»`,
         });
       }
     }

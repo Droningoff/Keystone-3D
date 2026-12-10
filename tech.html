@@ -3,39 +3,106 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Заказы · Keystone-3D</title>
-  <link rel="stylesheet" href="css/tech.css?v=20261207a">
+  <title>Заказы в обработке · Keystone 3D</title>
+  <link rel="icon" type="image/png" href="assets/keystone-3d-favicon.png">
+  <link rel="stylesheet" href="css/brand.css?v=20261210d">
+  <link rel="stylesheet" href="css/tech.css?v=20261209b">
+  <script type="importmap">
+  {
+    "imports": {
+      "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+      "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"
+    }
+  }
+  </script>
 </head>
-<body>
-  <main class="tech-page">
-    <header class="tech-header">
-      <div>
-        <p class="tech-brand">Keystone-3D</p>
-        <h1>Заказы техменеджера</h1>
-      </div>
+<body class="tech-app">
+  <header class="app-header">
+    <div class="tech-header tech-width">
+      <span class="app-brand"><span class="app-brand-symbol"><img src="assets/keystone-3d-header.png?v=20261209b" alt="" width="2172" height="724"></span><span>Keystone <span class="app-brand-accent">3D</span></span></span>
       <nav class="tech-toolbar">
         <span id="authUserLabel"></span>
         <a id="techSceneLink" href="index.html" hidden>Конструктор</a>
         <a id="authAdminLink" href="admin.html" hidden>Админ</a>
         <button id="authLogout" type="button" hidden>Выйти</button>
       </nav>
-    </header>
+    </div>
+  </header>
+  <main class="tech-page tech-width">
     <p id="techNotice" class="tech-notice" hidden></p>
     <section id="techQueue" hidden aria-labelledby="techQueueTitle">
-      <div class="tech-toolbar">
-        <h2 id="techQueueTitle">В обработке в УПП</h2>
-        <button id="techReload" type="button">Обновить</button>
+      <h1 id="techQueueTitle">Заказы в обработке</h1>
+      <form id="techQueueFilters" class="tech-queue-filters">
+        <div class="tech-filter">
+          <label for="techOrderFilter">Номер заказа или КД</label>
+          <input id="techOrderFilter" type="search" autocomplete="off">
+        </div>
+        <div class="tech-filter">
+          <label for="techStatusFilter">Статус Keystone-3D</label>
+          <select id="techStatusFilter"><option value="">Все статусы</option></select>
+        </div>
+        <div class="tech-filter">
+          <label for="techOrderSort">Сортировка</label>
+          <select id="techOrderSort">
+            <option value="">Порядок из 1С</option>
+            <option value="number-asc">Номер по возрастанию</option>
+            <option value="number-desc">Номер по убыванию</option>
+            <option value="status-asc">От новых к обработанным</option>
+            <option value="status-desc">От обработанных к новым</option>
+          </select>
+        </div>
+        <button id="techResetFilters" type="reset" disabled>Сбросить</button>
+        <div class="tech-queue-actions" role="group" aria-label="Действия с заказом">
+          <button id="techSelectedFiles" type="button" class="tech-button" data-permission="orderFiles" disabled>Показать файлы</button>
+          <button id="techSelectedScene" type="button" class="tech-scene-trigger" data-permission="orderScene" aria-controls="techSceneMenu" aria-expanded="false" disabled>Сцена</button>
+          <button id="techReload" type="button"><span aria-hidden="true">↻</span> Обновить</button>
+        </div>
+      </form>
+      <div id="techQueueLoading" class="tech-queue-loading" role="status" hidden>
+        <span class="tech-queue-spinner" aria-hidden="true"></span>
+        <span>Загружаем заказы. Пожалуйста, подождите…</span>
       </div>
-      <div class="tech-table">
+      <div id="techOrderTable" class="tech-pane tech-table" aria-label="Список заказов" hidden>
         <table>
-          <thead><tr><th>Заказ</th><th>Номер КД</th><th>Дата</th><th>Сцена</th><th>Модель Базиса</th><th>Статус Keystone-3D</th></tr></thead>
+          <thead>
+            <tr>
+              <th scope="col">Заказ</th>
+              <th scope="col">Статус Keystone-3D</th>
+              <th scope="col" data-permission="orderFiles">Файл eKKD</th>
+              <th scope="col" aria-label="Модель Базиса"></th>
+            </tr>
+          </thead>
           <tbody id="techOrders"></tbody>
         </table>
       </div>
-      <button id="techMore" type="button" hidden>Показать ещё</button>
+      <p id="techOrderCount" role="status"></p>
+      <div id="techSceneMenu" class="tech-scene-menu" popover></div>
+    </section>
+    <section id="techFilesView" hidden aria-labelledby="techFilesTitle">
+      <div class="tech-toolbar tech-files-header">
+        <a id="techBackToOrders" class="tech-button" href="tech.html"><span aria-hidden="true">←</span> К заказам</a>
+        <h1 id="techFilesTitle">Файлы заказа</h1>
+        <button id="techReloadFiles" type="button">Обновить файлы</button>
+      </div>
+      <div id="techColumns" class="tech-columns">
+        <section class="tech-pane" id="techOrderPane" aria-label="Папки и файлы">
+          <form id="techUpload" class="tech-upload" hidden>
+            <label for="techUploadFolder">Папка для загрузки</label>
+            <select id="techUploadFolder" required></select>
+            <button id="techAddFiles" type="button">Добавить файлы…</button>
+            <input id="techUploadInput" type="file" multiple hidden>
+          </form>
+          <div id="techOrderFiles" aria-live="polite"></div>
+        </section>
+        <div id="techColumnSplitter" class="tech-splitter" role="separator" aria-label="Ширина дерева папок" aria-orientation="vertical" aria-controls="techOrderPane" tabindex="0"></div>
+        <section id="techPreviewPane" class="tech-pane" aria-labelledby="techPreviewTitle">
+          <h2 id="techPreviewTitle">Предпросмотр</h2>
+          <div id="techPreviewContent" aria-live="polite">Выберите файл заказа.</div>
+        </section>
+      </div>
     </section>
     <p id="techMessage" class="tech-message" role="status" aria-live="polite"></p>
   </main>
-  <script type="module" src="js/tech.js?v=20261207d"></script>
+  <script type="module" src="js/tech.js?v=20261210c"></script>
 </body>
 </html>

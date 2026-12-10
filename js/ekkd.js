@@ -3,10 +3,12 @@
  * Берёт Room (контур, высота, толщина стен), DW (двери/окна) и «Короб» из Objects.
  * Координаты eKKD — метры; у нас — мм. Ось плана: X / Z (вторая координата point).
  */
-import { createModule, newProject, defaultRoom } from './model.js?v=20261204h';
+import { createModule, defaultRoom, localToWorld, moduleTransition, newId, newProject, worldToLocal } from './model.js?v=20261208a';
 import { newOpening, newObstacle, ensureAdvancedFields, syncSimpleAABB } from './roomGeom.js?v=20261127n';
+import { DEFAULT_CORNICE_DEPTH } from './sceneParts.js?v=20261210c';
 
 const m2mm = (v) => Math.round((+v || 0) * 1000);
+const roundMm = (v) => Math.round(v * 1000) / 1000;
 
 function xmlText(el, sel) {
   if (!el) return '';
@@ -165,6 +167,33 @@ function field(node, name) {
   return Array.from(node.children).find((child) => child.tagName === name)?.textContent.trim() || '';
 }
 
+function itemPose(node, ox, oz) {
+  const translation = field(node, 'translation').split(/\s+/).map(Number);
+  const rotation = field(node, 'rotation').split(/\s+/).map(Number);
+  const [, ay, , radians] = rotation;
+  if (translation.length !== 3 || !translation.every(Number.isFinite)
+    || rotation.length !== 4 || !rotation.every(Number.isFinite)
+    || (Math.abs(radians) > 0.00001 && Math.abs(ay) < 0.999)) return null;
+  const [x, y, z] = translation;
+  return { x: x * 1000 - ox, z: z * 1000 - oz, elev: roundMm(y * 1000),
+    rot: roundMm(radians * Math.sign(ay) * 180 / Math.PI) };
+}
+
+function moduleSupport(node, kitchen, type, elev) {
+  if (type === 'outline_wall') return {};
+  const feet = node.querySelector(':scope > LEGS');
+  const feetHeight = +xmlText(feet, 'HEIGHT');
+  const ownSocle = field(node, 'SocleHeight');
+  const model = field(node, 'SocleModelId') || xmlText(kitchen, 'SocleId');
+  const legHeight = xmlText(feet, 'URL') && feetHeight > 0 ? feetHeight : 0;
+  const plinth = model && model !== '0' && (legHeight || +ownSocle > 0)
+    ? +(ownSocle || xmlText(kitchen, 'SocleHeight') || feetHeight) : 0;
+  const height = legHeight || Math.max(0, plinth);
+  // eKKD сохраняет заводские параметры опор и у секций, поставленных на другой корпус.
+  if (height <= 0 || !Number.isFinite(height) || elev > height) return {};
+  return { legHeight, plinth: Number.isFinite(plinth) ? Math.max(0, plinth) : 0, supportHeight: height };
+}
+
 function sceneObjects(scene) {
   return Array.from(scene.querySelectorAll(':scope > Objects > KITCHENITEM'))
     .filter((node) => OUTLINE_TYPES.has(field(node, 'ObjectType')));
@@ -177,32 +206,249 @@ export function ekkdScenes(xmlTextStr) {
   }));
 }
 
+function frontDimension(text, width, facadeWidth) {
+  const expression = text.replace(/\s/g, '');
+  const match = /^(Width|Fas1Width|\d+(?:\.\d+)?)([+-]\d+(?:\.\d+)?)*$/i.exec(expression);
+  if (!match) return NaN;
+  const base = match[1].toLowerCase();
+  const initial = base === 'width' ? width : base === 'fas1width' ? facadeWidth : Number(base);
+  return (expression.slice(match[1].length).match(/[+-]\d+(?:\.\d+)?/g) || [])
+    .reduce((sum, term) => sum + Number(term), initial);
+}
+
+function parseCornerTransition(node, width) {
+  const fronts = [...node.querySelectorAll(':scope > FRONTITEMS > FRONT')];
+  for (const front of fronts) {
+    // ra*.wrl — профиль переходного уголка. Число в имени служит запасным вылетом.
+    const url = field(front, 'URL').split(/[/\\]/).at(-1);
+    const profile = /^ra[\p{L}_-]*(\d+)\.wrl$/iu.exec(url);
+    if (!profile) continue;
+    const facadeWidth = frontDimension(field(fronts[0], 'WIDTH'), width);
+    const stripWidth = frontDimension(field(front, 'WIDTH'), width, facadeWidth);
+    const nominalDepth = Number(profile[1]);
+    if (!(stripWidth > 0 && stripWidth <= width && nominalDepth > 0)) continue;
+    const sideCode = field(node, 'CornerSxDx') || field(node, 'SxDx');
+    const side = sideCode === '22' || (sideCode !== '21' && node.querySelector(':scope > MIRROR')) ? 'left' : 'right';
+    const explicit = frontDimension(field(front, 'LEFT'), width, facadeWidth);
+    const point = field(front, 'BottomLeftPoint').split(/\s+/);
+    const drawnX = point.length === 3 ? Number(point[0]) * 1000 + width / 2 : NaN;
+    const offset = Number.isFinite(explicit) ? explicit
+      : side === 'left' ? width - drawnX - stripWidth : drawnX;
+    if (!Number.isFinite(offset) || offset < -1 || offset + stripWidth > width + 1) continue;
+    return { side, offset: Math.max(0, Math.min(roundMm(offset), width - stripWidth)), width: stripWidth, depth: nominalDepth };
+  }
+  return null;
+}
+
+function matchCornerReturns(modules) {
+  const previousCorners = new Map();
+  const returnThickness = 16;
+  for (const module of modules) {
+    const transition = moduleTransition(module);
+    if (!transition) continue;
+    const { width, depth, elev, height, corner } = module.p;
+    const onLeft = corner.side === 'left';
+    const from = transition.x, to = from + transition.w;
+    let previousGap = Infinity;
+    let fitted;
+    for (const neighbor of modules) {
+      if (neighbor === module) continue;
+      const angle = (module.rot - neighbor.rot) * Math.PI / 180;
+      if (Math.abs(Math.cos(angle)) > 0.01) continue;
+      const other = neighbor.p;
+      if (Math.abs(elev - other.elev) > 5 || Math.min(height, other.height) <= 0) continue;
+      const points = [[0, 0], [other.width, 0], [0, other.depth], [other.width, other.depth]]
+        .map(([x, z]) => localToWorld(neighbor, x, 0, z))
+        .map(({ x, z }) => worldToLocal(module, x, z));
+      const xs = points.map(({ lx }) => lx);
+      const left = Math.min(...xs), right = Math.max(...xs);
+      const edge = onLeft ? right : left;
+      if (edge < from - returnThickness || edge > to + returnThickness || right < 0 || left > width) continue;
+      const gap = Math.min(...points.map(({ lz }) => lz)) - depth;
+      const rounded = Math.round(gap);
+      if (rounded < -1 || rounded > corner.depth + 25) continue;
+      if (edge >= from - 2 && edge <= to + 2) previousGap = Math.min(previousGap, Math.max(0, rounded));
+
+      const [backA, backB, frontA, frontB] = xs;
+      const frontEdge = onLeft ? Math.min(frontA, frontB) : Math.max(frontA, frontB);
+      if (onLeft ? frontEdge <= Math.max(backA, backB) : frontEdge >= Math.min(backA, backB)) continue;
+      if (fitted && gap >= fitted.gap) continue;
+      // Ограничиваем добор фасадом перпендикулярного ряда по всей его длине.
+      const insideLeft = Math.max(0, onLeft ? Math.max(backA, backB) : frontEdge);
+      const insideRight = Math.min(width, onLeft ? frontEdge : Math.min(backA, backB));
+      let start = Math.max(from, insideLeft), end = Math.min(to, insideRight);
+      if (end - start < 1) {
+        // При стыке по кромке схематичная полоса идёт от линии фасада внутрь соседнего ряда.
+        const thickness = Math.min(returnThickness, transition.w, insideRight - insideLeft);
+        if (thickness < 1) continue;
+        start = onLeft ? insideRight - thickness : insideLeft;
+        end = start + thickness;
+      }
+      fitted = { gap, corner: {
+        side: corner.side,
+        offset: roundMm(onLeft ? width - end : start),
+        width: roundMm(end - start),
+        depth: roundMm(Math.max(0, gap)),
+      } };
+    }
+    previousCorners.set(module.id, { ...corner, depth: Number.isFinite(previousGap) ? previousGap : corner.depth });
+    module.p.corner = fitted?.corner ?? { ...corner, depth: 0 };
+  }
+  return previousCorners;
+}
+
 function parseOutlineModules(scene, ox, oz) {
   const modules = [], skipped = [];
+  const kitchen = scene.querySelector(':scope > KitchenParameters');
   for (const [index, node] of sceneObjects(scene).entries()) {
     const type = OUTLINE_TYPES.get(field(node, 'ObjectType'));
     const name = field(node, 'ITEMNAME');
+    const labelNumber = Number(field(node, 'LabelNum'));
+    const hasLabelNumber = Number.isSafeInteger(labelNumber) && labelNumber > 0;
     const [width, height, depth] = ['WIDTH', 'HEIGHT', 'DEPTH'].map((key) => Number(field(node, key)));
-    const tr = field(node, 'translation').split(/\s+/).map(Number);
-    const rot = field(node, 'rotation').split(/\s+/).map(Number);
-    const [, ay, , radians] = rot;
-    if (![width, height, depth].every((v) => Number.isFinite(v) && v > 0)
-      || tr.length !== 3 || !tr.every(Number.isFinite) || rot.length !== 4 || !rot.every(Number.isFinite)
-      || (Math.abs(radians) > 0.00001 && Math.abs(ay) < 0.999)) {
-      skipped.push(name || `Модуль ${index + 1}`);
+    const pose = itemPose(node, ox, oz);
+    if (![width, height, depth].every((v) => Number.isFinite(v) && v > 0) || !pose) {
+      skipped.push(name || `Модуль ${hasLabelNumber ? labelNumber : index + 1}`);
       continue;
     }
     // В eKitchen X/Z указывают на центр основания. В Keystone опора — задний левый угол.
-    const degrees = Math.round(radians * Math.sign(ay) * 180000 / Math.PI) / 1000;
-    const a = degrees * Math.PI / 180;
-    const round = (v) => Math.round(v * 1000) / 1000;
-    const x = round(tr[0] * 1000 - ox - (width * Math.cos(a) + depth * Math.sin(a)) / 2);
-    const z = round(tr[2] * 1000 - oz - (-width * Math.sin(a) + depth * Math.cos(a)) / 2);
-    const module = createModule(type, x, { width, height, depth, elev: round(tr[1] * 1000) }, {}, { x, z, rot: degrees });
+    const corner = localToWorld(pose, -width / 2, 0, -depth / 2);
+    const x = roundMm(corner.x), z = roundMm(corner.z);
+    const { legHeight, plinth, supportHeight = 0 } = moduleSupport(node, kitchen, type, pose.elev);
+    const module = createModule(type, x, { width, height: height + supportHeight, depth, elev: pose.elev }, {}, { x, z, rot: pose.rot });
+    if (supportHeight) Object.assign(module.p, { legHeight, plinth });
+    const transition = parseCornerTransition(node, width);
+    if (transition) module.p.corner = transition;
     module.name = name;
+    if (hasLabelNumber) module.ekkdLabelNumber = labelNumber;
     modules.push(module);
   }
-  return { modules, skipped };
+  return { modules, skipped, previousCorners: matchCornerReturns(modules) };
+}
+
+function countertopArc(a, b, c) {
+  const dx = b.x - a.x, dz = b.z - a.z, ex = c.x - a.x, ez = c.z - a.z;
+  const cross = 2 * (dx * ez - dz * ex);
+  if (Math.abs(cross) < 0.0001) return [a, b, c];
+  const b2 = dx * dx + dz * dz, c2 = ex * ex + ez * ez;
+  const x = a.x + (b2 * ez - c2 * dz) / cross;
+  const z = a.z + (dx * c2 - ex * b2) / cross;
+  const start = Math.atan2(a.z - z, a.x - x);
+  const end = Math.atan2(c.z - z, c.x - x);
+  const turn = 2 * Math.PI;
+  const ccw = (end - start + turn) % turn;
+  const sweep = cross > 0 ? ccw : ccw - turn;
+  const steps = Math.max(2, Math.ceil(Math.abs(sweep) / (Math.PI / 36)));
+  const radius = Math.hypot(a.x - x, a.z - z);
+  const points = [a];
+  for (let i = 1; i < steps; i++) {
+    const angle = start + sweep * i / steps;
+    points.push({ x: x + radius * Math.cos(angle), z: z + radius * Math.sin(angle) });
+  }
+  points.push(c);
+  return points;
+}
+
+function countertopEdges(element) {
+  const points = [...(element?.children ?? [])].filter((point) => point.tagName === 'point').map((point) => ({
+    x: Number(point.getAttribute('x') ?? NaN) * 1000, z: Number(point.getAttribute('y') ?? NaN) * 1000,
+    arc: point.getAttribute('type') === 'arc',
+  }));
+  if (points.length < 3 || !points.every(({ x, z }) => Number.isFinite(x) && Number.isFinite(z))) return [];
+  return points.flatMap((a, i) => {
+    if (a.arc) return [];
+    const b = points[(i + 1) % points.length];
+    return [b.arc ? countertopArc(a, b, points[(i + 2) % points.length]) : [a, b]];
+  });
+}
+
+function parseCountertops(scene, ox, oz) {
+  const countertops = [];
+  for (const node of scene.querySelectorAll(':scope > Objects > KITCHENITEM')) {
+    if (field(node, 'ObjectType') !== '7') continue;
+    const pose = itemPose(node, ox, oz);
+    const thickness = Number(field(node, 'Tickness'));
+    if (!pose || !(thickness > 0 && Number.isFinite(thickness))) continue;
+    const rings = [...node.querySelectorAll(':scope > DATA > contours > contour')];
+    const points = (ring) => countertopEdges(ring.querySelector(':scope > points')).flatMap((edge) => edge.slice(0, -1));
+    const outer = rings.find((ring) => ring.getAttribute('hole') !== 'true');
+    let outline = outer ? points(outer) : [];
+    if (outline.length < 3) {
+      const length = Number(field(node, 'Length')), width = Number(field(node, 'Width'));
+      if (!(length > 0 && width > 0)) continue;
+      outline = [{ x: -length / 2, z: 0 }, { x: length / 2, z: 0 },
+        { x: length / 2, z: width }, { x: -length / 2, z: width }];
+    }
+    const xs = outline.map(({ x }) => x), zs = outline.map(({ z }) => z);
+    const minX = Math.min(...xs), minZ = Math.min(...zs);
+    const width = roundMm(Math.max(...xs) - minX), depth = roundMm(Math.max(...zs) - minZ);
+    if (width <= 0 || depth <= 0) continue;
+    const corner = localToWorld(pose, minX, 0, minZ);
+    const relative = ({ x, z }) => [roundMm(x - minX), roundMm(z - minZ)];
+    const holes = rings.filter((ring) => ring.getAttribute('hole') === 'true')
+      .map((ring) => points(ring).map(relative)).filter((ring) => ring.length >= 3);
+    const borders = [];
+    for (const border of node.querySelectorAll(':scope > children > KITCHENITEM')) {
+      if (field(border, 'ObjectType') !== '9') continue;
+      const borderPose = itemPose(border, 0, 0);
+      const height = +field(border, 'Height'), borderWidth = +field(border, 'Width');
+      if (!borderPose || !(height > 0 && borderWidth > 0)) continue;
+      const flags = xmlText(border, 'DATA > flags').split(/\s+/);
+      const edges = countertopEdges(border.querySelector(':scope > DATA > points'));
+      const distinct = edges.filter(([a, ...rest]) => rest.some((b) => Math.hypot(b.x - a.x, b.z - a.z) > 0.01));
+      const paths = (flags.length === edges.length ? edges : distinct)
+        .filter((_, i) => Number(flags[i]) > 0)
+        .map((edge) => edge.map(({ x, z }) => relative(localToWorld(borderPose, x, 0, z))));
+      if (paths.length) borders.push({ height, width: borderWidth, offset: borderPose.elev - thickness, paths });
+    }
+    countertops.push({ id: '__top_' + newId(), x: roundMm(corner.x), z: roundMm(corner.z), rot: pose.rot,
+      width, depth, thickness, elev: pose.elev, mat: 'top38_oak', name: field(node, 'ITEMNAME') || 'Столешница',
+      moduleIds: [], ekkd: { width, depth, outline: outline.map(relative), holes, borders } });
+  }
+  return countertops;
+}
+
+function parseCornices(scene, modules, ox, oz) {
+  const kitchen = scene.querySelector(':scope > KitchenParameters');
+  const height = +xmlText(kitchen, 'CorniceHeight');
+  const cornices = [];
+  for (const node of scene.querySelectorAll(':scope > Objects > KITCHENITEM')) {
+    if (field(node, 'ObjectType') !== '12') continue;
+    const pose = itemPose(node, ox, oz);
+    const profileHeight = +field(node, 'Height') || +field(node, 'HEIGHT') || height;
+    const depth = +field(node, 'Depth') || +field(node, 'DEPTH') || Math.min(DEFAULT_CORNICE_DEPTH, profileHeight);
+    if (!pose || !(profileHeight > 0) || !(depth > 0)) continue;
+    const flags = xmlText(node, 'DATA > flags').split(/\s+/).map(Number);
+    const paths = countertopEdges(node.querySelector(':scope > DATA > points')).filter((_, i) => flags[i] > 0);
+    if (!paths.length) continue;
+    const extensions = [Math.max(0, +field(node, 'AddWidthLeft') || 0), Math.max(0, +field(node, 'AddWidthRight') || 0)];
+    const first = paths[0], last = paths.at(-1);
+    const reverse = last.at(-1).x < first[0].x;
+    if (reverse) extensions.reverse();
+    for (const [path, index, neighbor, distance] of [
+      [first, 0, 1, extensions[0]], [last, last.length - 1, last.length - 2, extensions[1]],
+    ]) {
+      if (!distance) continue;
+      const a = path[index], b = path[neighbor];
+      const length = Math.hypot(a.x - b.x, a.z - b.z);
+      if (length > 0) path[index] = { x: a.x + (a.x - b.x) * distance / length, z: a.z + (a.z - b.z) * distance / length };
+    }
+    cornices.push({ ...pose, name: field(node, 'ITEMNAME').split(';').slice(0, 2).join(' · ').replace('Мод: ', '') || 'Карниз',
+      height: profileHeight, depth, paths: paths.map((path) => path.map(({ x, z }) => [roundMm(x), roundMm(z)])) });
+  }
+  if (!cornices.length && height > 0) {
+    const upper = +xmlText(kitchen, 'CorniceId');
+    const lower = +xmlText(kitchen, 'CorniceDownId');
+    const depth = Math.min(DEFAULT_CORNICE_DEPTH, height);
+    for (const module of modules) {
+      if (module.type !== 'outline_wall' && module.type !== 'outline_tall') continue;
+      const profiles = [];
+      if (upper > 0) profiles.push({ bottom: false, height, depth });
+      if (lower > 0 && module.type === 'outline_wall') profiles.push({ bottom: true, height, depth });
+      if (profiles.length) module.ekkdCornices = profiles;
+    }
+  }
+  return cornices;
 }
 
 export function parseEkkd(xmlTextStr, { withModules = false, sceneIndex } = {}) {
@@ -266,7 +512,10 @@ export function parseEkkd(xmlTextStr, { withModules = false, sceneIndex } = {}) 
     x: Math.round(+ob.x - ox),
     z: Math.round(+ob.z - oz),
   }));
-  const { modules, skipped } = withModules ? parseOutlineModules(scene, ox, oz) : { modules: [], skipped: [] };
+  const { modules, skipped, previousCorners } = withModules
+    ? parseOutlineModules(scene, ox, oz) : { modules: [], skipped: [], previousCorners: new Map() };
+  const countertops = withModules ? parseCountertops(scene, ox, oz) : [];
+  const cornices = withModules ? parseCornices(scene, modules, ox, oz) : [];
 
   const xs = plan.map((p) => p.x), zs = plan.map((p) => p.z);
   const room = {
@@ -301,6 +550,9 @@ export function parseEkkd(xmlTextStr, { withModules = false, sceneIndex } = {}) 
   return {
     room,
     modules,
+    previousCorners,
+    countertops,
+    cornices,
     name,
     orderNum,
     meta: {
@@ -324,7 +576,9 @@ export function projectFromEkkd(xmlTextStr, fileName = '', options) {
   p.name = parsed.name || fileName.replace(/\.ekkd$/i, '') || p.name;
   p.room = parsed.room;
   p.modules = parsed.modules;
+  p.countertops = parsed.countertops;
+  p.cornices = parsed.cornices;
   p.fixtures = [];
-  p.settings = { ...p.settings, sourceEkkd: fileName || null };
+  p.settings = { ...p.settings, sourceEkkd: fileName || null, fittedEkkdCorners: true };
   return { project: p, meta: parsed.meta };
 }

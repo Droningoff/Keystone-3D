@@ -16,7 +16,7 @@ import {
   movePanelBy, moveFittingBy, snapPanelDelta, resolvePanelDelta,
   makeDragPlane, rayPlaneHit, nearestHingeSlot,
 } from './moduleInteract.js?v=20261028n';
-import { gatePage } from './authGate.js?v=20261207d';
+import { gatePage } from './authGate.js?v=20261209';
 
 const $ = (s) => document.querySelector(s);
 const STORE = 'furniture-module-ctor-v4';
@@ -1176,7 +1176,7 @@ async function boot() {
   if (booted) return;
   booted = true;
   try {
-    if (!await gatePage()) return;
+    if (!await gatePage({ modulePermission: 'module1' })) return;
   } catch (e) {
     status('Вход: ' + e.message, 'err');
     return;

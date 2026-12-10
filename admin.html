@@ -2,11 +2,15 @@
 <html lang="ru">
 <head>
   <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Админ — Keystone-3D</title>
-  <link rel="stylesheet" href="css/app.css?v=20261207a">
+  <link rel="icon" type="image/png" href="assets/keystone-3d-favicon.png">
+  <link rel="stylesheet" href="css/brand.css?v=20261210d">
+  <link rel="stylesheet" href="css/app.css?v=20261209">
 </head>
 <body class="admin-page auth-locked">
-  <header>
+  <header class="app-header">
+    <span class="app-brand"><span class="app-brand-symbol"><img src="assets/keystone-3d-header.png?v=20261209b" alt="" width="2172" height="724"></span><span>Keystone <span class="app-brand-accent">3D</span></span></span>
     <a class="btn-link" href="index.html?v=20261127g">← Сцена</a>
     <span class="prj-name">Админ-панель</span>
     <div class="spacer"></div>
@@ -27,6 +31,49 @@
       <button type="button" id="admUsersExport">Скачать users.json</button>
       <button type="button" id="admUsersReload">Обновить список</button>
     </div>
+    <p id="admUserCreated" class="muted" role="status"></p>
+    <dialog id="admUserDialog" class="admin-user-dialog" aria-labelledby="admUserTitle">
+      <form id="admUserForm" method="dialog">
+        <h2 id="admUserTitle">Добавить пользователя</h2>
+        <fieldset class="admin-grid" aria-label="Учётная запись">
+          <label>Логин
+            <input name="login" type="text" maxlength="80" autocomplete="off" autocapitalize="none" spellcheck="false" required autofocus>
+          </label>
+          <label>Отображаемое имя (необязательно)
+            <input name="name" type="text" maxlength="160">
+          </label>
+          <label>Роль <select name="role" required></select></label>
+          <label id="admPasswordMode">Первый вход
+            <select name="passwordMode">
+              <option value="code">По временному коду</option>
+              <option value="password">С готовым паролем</option>
+            </select>
+          </label>
+          <label id="admManualPassword" hidden>Пароль
+            <input name="password" type="password" maxlength="256" autocomplete="new-password">
+          </label>
+        </fieldset>
+        <p id="admUserError" role="alert"></p>
+        <div class="admin-actions">
+          <button type="submit" class="primary">Создать</button>
+          <button type="button" id="admUserCancel">Отмена</button>
+        </div>
+      </form>
+    </dialog>
+    <dialog id="admCodeDialog" class="admin-user-dialog" aria-labelledby="admCodeTitle">
+      <form method="dialog">
+        <h2 id="admCodeTitle">Временный код</h2>
+        <p>Передайте сотруднику логин и код. Их нужно ввести на странице входа.</p>
+        <p>Логин <strong id="admCodeLogin"></strong></p>
+        <p><code id="admCodeValue" class="admin-code"></code></p>
+        <p id="admCodeExpiry" class="muted"></p>
+        <div class="admin-actions">
+          <button type="button" class="primary" id="admCopyCode">Копировать код</button>
+          <button>Закрыть</button>
+        </div>
+        <p id="admCodeFeedback" role="status"></p>
+      </form>
+    </dialog>
     <table class="admin-table" id="admUsersTable">
       <thead>
         <tr>
@@ -40,6 +87,25 @@
       </thead>
       <tbody></tbody>
     </table>
+
+    <section id="admRoles" aria-labelledby="admRolesTitle" hidden>
+      <h2 id="admRolesTitle">Роли</h2>
+      <div class="admin-actions">
+        <select id="admRoleSelect" aria-label="Роль для настройки"></select>
+        <button type="button" id="admRoleNew">Новая роль</button>
+        <button type="button" id="admRoleCopy">Копировать роль</button>
+      </div>
+      <form id="admRoleForm">
+        <label>Название роли <input name="roleName" maxlength="80" required></label>
+        <div id="admPermissions" class="admin-grid"></div>
+        <p id="admAdminRoleNote" class="muted" hidden>Управление пользователями и ролями доступно встроенной роли администратора.</p>
+        <div class="admin-actions">
+          <button type="submit" class="primary">Сохранить роль</button>
+          <button type="button" id="admRoleDelete" class="danger" hidden>Удалить роль</button>
+        </div>
+        <p id="admRoleStatus" role="status"></p>
+      </form>
+    </section>
 
     <h2>Настройки сайта</h2>
     <div class="admin-actions">
@@ -84,6 +150,6 @@
     <p id="admStatus" class="muted" style="margin-top:20px"></p>
   </main>
 
-  <script type="module" src="js/admin.js?v=20261207d"></script>
+  <script type="module" src="js/admin.js?v=20261210c"></script>
 </body>
 </html>

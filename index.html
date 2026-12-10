@@ -3,7 +3,9 @@
 <head>
   <meta charset="utf-8">
   <title>Конструктор корпусной мебели</title>
-  <link rel="stylesheet" href="css/app.css?v=20261207c">
+  <link rel="icon" type="image/png" href="assets/keystone-3d-favicon.png">
+  <link rel="stylesheet" href="css/brand.css?v=20261210d">
+  <link rel="stylesheet" href="css/app.css?v=20261210f">
   <script type="importmap">
   {
     "imports": {
@@ -14,7 +16,8 @@
   </script>
 </head>
 <body class="auth-locked">
-  <header>
+  <header class="app-header">
+    <span class="app-brand"><span class="app-brand-symbol"><img src="assets/keystone-3d-header.png?v=20261209b" alt="" width="2172" height="724"></span><span>Keystone <span class="app-brand-accent">3D</span></span></span>
     <input id="prjName" class="prj-name" title="Название проекта">
     <div class="spacer"></div>
     <span id="authUserLabel" class="auth-user" title="Текущий пользователь"></span>
@@ -25,29 +28,29 @@
     <span id="total" class="total"></span>
     <button data-act="undo" title="Отменить · Ctrl+Z">↶</button>
     <button data-act="redo" title="Повторить · Ctrl+Y / Ctrl+Shift+Z">↷</button>
-    <button data-act="new">Новый</button>
-    <button data-act="demoKitchen" title="Новая сцена: кухня из линейки Самолет">Пример кухни</button>
-    <a class="btn-link" data-site-link="module1" href="module.html?v=20261127g" title="Конструктор модуля v1 — детали вручную">Модуль v1</a>
-    <a class="btn-link" data-site-link="module2" href="module2.html?v=20261127g" title="Конструктор модулей v2 — шаблоны и мебельные правила">Модуль v2</a>
-    <a class="btn-link" data-site-link="module3" href="module3.html?v=20261127g" title="Конструктор модулей v3 — отдельная страница">Модуль v3</a>
-    <button data-act="open">Открыть</button>
-    <button data-act="save">Сохранить</button>
-    <button data-act="spec">Спецификация</button>
-    <button data-act="bazis" class="primary">Выгрузить в Базис</button>
-    <button data-act="bazisTest">Тест Базиса</button>
-    <button data-act="csv">CSV</button>
-    <button data-act="onec">В 1С</button>
+    <button data-act="new" data-permission="projectFiles">Новый</button>
+    <button data-act="demoKitchen" data-permission="projectFiles" title="Новая сцена: кухня из линейки Самолет">Пример кухни</button>
+    <a class="btn-link" data-site-link="module1" data-permission="module1" href="module.html?v=20261127g" title="Конструктор модуля v1 — детали вручную">Модуль v1</a>
+    <a class="btn-link" data-site-link="module2" data-permission="module2" href="module2.html?v=20261127g" title="Конструктор модулей v2 — шаблоны и мебельные правила">Модуль v2</a>
+    <a class="btn-link" data-site-link="module3" data-permission="module3" href="module3.html?v=20261127g" title="Конструктор модулей v3 — отдельная страница">Модуль v3</a>
+    <button data-act="open" data-permission="projectFiles">Открыть</button>
+    <button data-act="save" data-permission="projectFiles">Сохранить</button>
+    <button data-act="spec" data-permission="spec">Спецификация</button>
+    <button data-act="bazis" data-permission="bazisExport" class="primary">Выгрузить в Базис</button>
+    <button data-act="bazisTest" data-permission="bazisExport">Тест Базиса</button>
+    <button data-act="csv" data-permission="csvExport">CSV</button>
+    <button data-act="onec" data-permission="onecExport">В 1С</button>
     <input type="file" id="fileOpen" accept=".json" hidden>
     <input type="file" id="fileEkkd" accept=".ekkd,.xml,text/xml" hidden>
     <input type="file" id="libImport" accept=".json" hidden>
   </header>
   <section id="techEditorBar" class="tech-editor-bar" hidden aria-label="Работа с заказом">
-    <a href="tech.html">К заказам</a>
     <strong id="techOrderTitle"></strong>
-    <button id="techFiles" type="button">Файлы заказа</button>
-    <button id="techSave" type="button" class="primary">Сохранить сцену</button>
-    <button id="techExport" type="button">Скрипт Базиса</button>
-    <button id="techAttach" type="button">Прикрепить .b3d</button>
+    <button id="techBackToOrders" type="button"><span aria-hidden="true">←</span> К заказам</button>
+    <button id="techSave" type="button" data-permission="orderSave" class="primary">Сохранить сцену</button>
+    <button id="techExport" type="button" data-permission="orderExport">Скрипт Базиса</button>
+    <button id="techAttach" type="button" data-permission="orderAttach">Прикрепить .b3d</button>
+    <button id="techChecklist" type="button" data-permission="orderChecklist" hidden>Чек-лист</button>
     <input id="techBazisFile" type="file" accept=".b3d" hidden>
     <span id="techWorkState" role="status"></span>
   </section>
@@ -59,32 +62,27 @@
       <button value="logout" class="danger">Выйти без сохранения</button>
     </form>
   </dialog>
-  <dialog id="techSources" class="tech-sources">
-    <form method="dialog"><button class="tech-close" value="cancel" aria-label="Закрыть">×</button></form>
-    <h2>Файлы заказа</h2>
-    <div id="techSourceFiles"></div>
-    <div id="techImportFields" hidden>
-      <label id="techVariantLabel">Вариант сцены <select id="techVariant"></select></label>
-      <div class="btnrow">
-        <button id="techRoomOnly" type="button">Только помещение</button>
-        <button id="techRoomModules" type="button" class="primary">Помещение и габариты</button>
-      </div>
-    </div>
-    <p id="techImportMessage" role="status"></p>
-    <button id="techDraw" type="button">Построить помещение с нуля</button>
+  <dialog id="techLeaveConfirm" class="tech-sources" aria-labelledby="techLeaveTitle">
+    <h2 id="techLeaveTitle">Перейти к файлам заказа?</h2>
+    <p>В сцене есть несохранённые изменения.</p>
+    <form method="dialog" class="btnrow">
+      <button value="stay" autofocus>Остаться</button>
+      <button value="discard" class="danger">Перейти без сохранения</button>
+      <button value="save" class="primary" data-permission="orderSave">Сохранить и перейти</button>
+    </form>
   </dialog>
 
   <main>
     <aside class="left">
       <nav class="tabs" aria-label="Разделы">
         <div class="tabs-row" role="tablist">
-          <button class="tab active" data-tab="room" role="tab" aria-selected="true">Помещение</button>
-          <button class="tab" data-tab="sam" role="tab">Каталог</button>
-          <button class="tab" data-tab="fix" role="tab">Объекты</button>
+          <button class="tab active" data-tab="room" data-permission="room" role="tab" aria-selected="true">Помещение</button>
+          <button class="tab" data-tab="sam" data-permission="catalog" role="tab">Каталог</button>
+          <button class="tab" data-tab="fix" data-permission="objects" role="tab">Объекты</button>
         </div>
         <div class="tabs-row" role="tablist">
-          <button class="tab" data-tab="lib" role="tab" title="Процедурные модули, избранное и слои сцены">Библиотека</button>
-          <button class="tab" data-tab="brief" role="tab">ТЗ → ИИ</button>
+          <button class="tab" data-tab="lib" data-permission="library" role="tab" title="Процедурные модули, избранное и слои сцены">Библиотека</button>
+          <button class="tab" data-tab="brief" data-permission="brief" role="tab">ТЗ → ИИ</button>
         </div>
       </nav>
 
@@ -200,7 +198,7 @@
           <summary>План (вид сверху)</summary>
           <div class="btnrow">
             <button id="btnPlanFromPoint" type="button" class="primary" title="Гибкий план: стены от любой вершины, длины и углы">План от точки…</button>
-            <button type="button" data-act="importEkkd" title="Новый проект из бланка eKitchen (.ekkd): контур комнаты, двери/окна, короба">Из eKKD…</button>
+            <button type="button" data-act="importEkkd" data-permission="importRoom" title="Новый проект из бланка eKitchen (.ekkd): контур комнаты, двери/окна, короба">Из eKKD…</button>
           </div>
           <p class="muted">Контур на каждом уровне замера (пол, потолок, столешница…). Углы считаются сами. «Из eKKD…» — загрузить помещение из бланка eKitchen.</p>
           <div class="btnrow plan-layers"></div>
@@ -227,6 +225,14 @@
           <summary>Коммуникации</summary>
           <p class="muted">Розетки, выключатели, трубы — клик, затем пол или стена.</p>
           <div id="commLib" class="ctor-grid"></div>
+          <div id="commOutlines" hidden>
+            <label for="commLegHeight">Высота ножек, мм</label>
+            <input id="commLegHeight" type="number" min="1" step="1" value="100" required>
+            <div class="ctor-grid">
+              <button type="button" class="ctor-card" data-leg-outline="outline_base">Нижний габарит на ножках</button>
+              <button type="button" class="ctor-card" data-leg-outline="outline_tall">Пенал на ножках</button>
+            </div>
+          </div>
         </details>
 
         <details class="room-block" open>
@@ -430,7 +436,7 @@
       </div>
       <div class="cmd">
         <div id="log" class="log"></div>
-        <form id="cmdForm">
+        <form id="cmdForm" data-permission="brief">
           <input id="cmd" placeholder="Команда или ТЗ: вкладка «ТЗ → ИИ» для опросника · «помощь»" autocomplete="off">
           <button>▶</button>
         </form>
@@ -448,6 +454,6 @@
 
   <dialog id="specDlg"><div id="specBody"></div><form method="dialog"><button>Закрыть</button></form></dialog>
 
-  <script type="module" src="js/main.js?v=20261207d"></script>
+  <script type="module" src="js/main.js?v=20261210f"></script>
 </body>
 </html>

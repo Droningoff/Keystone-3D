@@ -1,19 +1,31 @@
 import { createServer } from 'node:http';
-import { createReadStream } from 'node:fs';
-import { mkdir, readFile, readdir, realpath, rename, stat, writeFile } from 'node:fs/promises';
+import { constants, createReadStream, createWriteStream } from 'node:fs';
+import { copyFile, mkdir, mkdtemp, readFile, readdir, realpath, rename, rmdir, stat, unlink, writeFile } from 'node:fs/promises';
 import { createHash, randomBytes } from 'node:crypto';
 import { basename, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { pipeline } from 'node:stream/promises';
-import { spawn } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
+import { promisify } from 'node:util';
 import { normalizeLogin, openAccounts } from './accounts.mjs';
+import { hasPermission } from '../js/access.js';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const env = process.env;
 const port = Number(env.KS3D_PORT || 8082);
 const origin = env.KS3D_ORIGIN || `http://127.0.0.1:${port}`;
+const localOrigin = new URL(origin);
+const canOpenOnWindows = process.platform === 'win32'
+  && ['127.0.0.1', 'localhost', '[::1]'].includes(localOrigin.hostname);
+const execFileAsync = promisify(execFile);
 const preview = env.KS3D_TECH_PREVIEW ? JSON.parse(await readFile(env.KS3D_TECH_PREVIEW, 'utf8')) : null;
 const upstream = env.KS3D_UPP_URL?.replace(/\/+$/, '');
+const checklistUsers = JSON.parse(env.KS3D_UPP_CHECKLIST_USERS || '{}');
+const folderRoots = new Map([
+  ['scan', env.KS3D_UPP_SCAN_ROOT],
+  ['incoming', env.KS3D_UPP_INCOMING_ROOT],
+]);
 const stateDir = resolve(env.KS3D_TECH_STATE || join(root, '..', 'Keystone-3D-order-state'));
 const sessions = new Map(), writes = new Map(), loginAttempts = new Map();
 const cookie = 'ks3d_session';
@@ -44,6 +56,12 @@ const inside = (parent, child) => {
 const defaultState = () => ({ status: 'new', revision: 0, sceneRevision: 0, project: null, bazis: null, updatedAt: null });
 const keyPattern = /^[\p{L}\p{N}_-]{1,80}$/u;
 const filePattern = /^[a-f0-9]{64}$/;
+const uuidPattern = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
+const openExtensions = new Set([
+  '.pdf', '.jpg', '.jpeg', '.jfif', '.png', '.gif', '.bmp', '.webp', '.tif', '.tiff',
+  '.txt', '.csv', '.log', '.md', '.xml', '.json', '.rtf', '.doc', '.docx', '.odt',
+  '.xls', '.xlsx', '.xlsb', '.ods', '.mxl', '.b3d', '.f3d', '.ekkd', '.dwg', '.dxf', '.obj',
+]);
 
 function fail(status, message) {
   throw Object.assign(new Error(message), { status });
@@ -80,33 +98,36 @@ function sessionToken(req) {
   return req.headers.cookie?.match(/(?:^|;\s*)ks3d_session=([a-f0-9]{64})(?:;|$)/)?.[1];
 }
 
-function requireSession(req, ...roles) {
+function requireSession(req) {
   const key = sessionToken(req);
   const session = sessions.get(key);
   const account = session && accounts.find(session.login);
-  if (!account || session.until <= Date.now() || account.active === false || account.passHash !== session.passHash) {
+  if (!account || !account.passHash || account.invitation || session.until <= Date.now()
+    || account.active === false || account.passHash !== session.passHash) {
     sessions.delete(key);
     fail(401, 'Войдите в Keystone-3D');
   }
-  if (roles.length && !roles.includes(account.role)) fail(403, 'У вашей роли нет доступа к этому разделу');
   return { ...accounts.publicUser(account), preview: !!preview };
 }
 
-async function signIn(req, res) {
+function requirePermissions(user, ...keys) {
+  if (keys.some((key) => !hasPermission(user, key))) fail(403, 'У вашей роли нет доступа к этому действию');
+}
+
+async function signIn(req, res, activate = false) {
   const now = Date.now();
   for (const [key, s] of sessions) if (s.until <= now) sessions.delete(key);
   for (const [ip, a] of loginAttempts) if (a.until <= now) loginAttempts.delete(ip);
   const ip = req.socket.remoteAddress;
+  const { login, password, code } = await bodyJson(req, 4096) || {};
   const attempts = loginAttempts.get(ip) || { count: 0, until: now + 60_000 };
   if (attempts.count >= 12) fail(429, 'Слишком много попыток. Повторите через минуту.');
-  const { login, password } = await bodyJson(req, 4096) || {};
-  const account = await accounts.authenticate(login, password);
-  if (!account) {
-    attempts.count++;
-    loginAttempts.set(ip, attempts);
-    fail(401, 'Неверный логин или пароль');
-  }
-  loginAttempts.delete(ip);
+  attempts.count++;
+  loginAttempts.set(ip, attempts);
+  const account = activate ? await accounts.activate(login, code, password) : await accounts.authenticate(login, password);
+  if (!account) fail(401, 'Неверный логин, пароль или временный код');
+  if (loginAttempts.get(ip) === attempts) attempts.count--;
+  if (account.setupPassword) return json(res, { setupPassword: true });
   sessions.delete(sessionToken(req));
   const token = randomBytes(32).toString('hex');
   const user = { ...accounts.publicUser(account), preview: !!preview };
@@ -126,6 +147,94 @@ async function upp(path) {
   if (response.status === 404) fail(404, 'Заказ или файл недоступен');
   if (!response.ok) fail(502, 'УПП не смогла выполнить запрос');
   return response;
+}
+
+function checklistPayload(data) {
+  if (!data || !/^(?:new|[a-f0-9]{64})$/.test(data.revision)
+    || !uuidPattern.test(data.typeId) || data.fresh === true
+    || (data.documentId != null && !uuidPattern.test(data.documentId))
+    || !uuidPattern.test(data.requestId) || !Array.isArray(data.changes) || data.changes.length > 500) {
+    fail(400, 'Некорректные данные чек-листа');
+  }
+  const { revision, typeId, documentId, requestId, changes } = data;
+  for (const cell of changes) {
+    if (!cell || typeof cell.id !== 'string' || !/^[\p{L}\p{N}_]{1,160}$/u.test(cell.id)
+      || !(typeof cell.value === 'boolean' || (Number.isFinite(cell.value) && Math.abs(cell.value) <= 1_000_000)
+        || (typeof cell.value === 'string' && cell.value.length <= 4_000))) fail(422, 'Некорректное значение ячейки');
+  }
+  return { revision, typeId, documentId: documentId ?? null, requestId, changes };
+}
+
+async function checklistDraft(req, res, id, user) {
+  const key = 'checklist-' + hash(id + '\n' + user.login).toString('hex');
+  const path = join(stateDir, key + '.json');
+  const read = async () => {
+    try { return JSON.parse(await readFile(path, 'utf8')); }
+    catch (error) {
+      if (error.code !== 'ENOENT') throw error;
+      return { revision: 0, draft: null };
+    }
+  };
+  if (req.method === 'GET') return json(res, await read());
+  if (req.method !== 'PUT') fail(405, 'Метод не поддерживается');
+  const data = await bodyJson(req, 256 * 1024);
+  const draft = data?.draft == null ? null : {
+    ...checklistPayload(data.draft), pending: data.draft.pending === true,
+  };
+  const next = (writes.get(key) || Promise.resolve()).catch(() => {}).then(async () => {
+    const current = await read();
+    if (data?.revision !== current.revision) fail(409, 'Черновик уже изменился в другом окне');
+    const result = { revision: current.revision + 1, draft };
+    const tmp = join(stateDir, key + '.' + randomBytes(8).toString('hex') + '.tmp');
+    await writeFile(tmp, JSON.stringify(result), { flag: 'wx' });
+    await rename(tmp, path);
+    return result;
+  });
+  writes.set(key, next);
+  try { return json(res, await next); }
+  finally { if (writes.get(key) === next) writes.delete(key); }
+}
+
+async function orderChecklist(req, res, url, id, action, user) {
+  requirePermissions(user, 'orderChecklist');
+  if (preview || !upstream) fail(503, 'Для чек-листа требуется подключение к УПП');
+  if (!uuidPattern.test(id)) fail(404, 'Заказ не найден');
+  if (action === 'draft') return checklistDraft(req, res, id, user);
+  let path = 'orders/' + encodeURIComponent(id) + '/checklist';
+  let payload;
+  if (!action && req.method === 'GET') {
+    const args = new URLSearchParams();
+    const typeId = url.searchParams.get('typeId');
+    if (typeId && !uuidPattern.test(typeId)) fail(400, 'Неизвестный вид чек-листа');
+    if (typeId) args.set('typeId', typeId);
+    if (args.size) path += '?' + args;
+  } else if ((!action && req.method === 'PUT') || (action === 'calculate' && req.method === 'POST')) {
+    if (req.method === 'PUT') requirePermissions(user, 'orderChecklistSend');
+    payload = checklistPayload(await bodyJson(req, 256 * 1024));
+    if (action) path += '/calculate';
+    else payload.responsibleCode = Object.hasOwn(checklistUsers, user.login) ? checklistUsers[user.login] : user.login;
+  } else fail(405, 'Метод не поддерживается');
+
+  let response;
+  try {
+    response = await fetch(upstream + '/' + path, {
+      method: req.method,
+      headers: { Authorization: env.KS3D_UPP_AUTH, ...(payload && { 'Content-Type': 'application/json' }) },
+      body: payload && JSON.stringify(payload),
+      signal: AbortSignal.timeout(45_000),
+      redirect: 'error',
+    });
+  } catch { fail(502, 'УПП не ответила. Изменения сохранены в черновике, если он был записан.'); }
+  const data = await response.json().catch(() => null);
+  if (!response.ok) {
+    if ([400, 404, 409, 422].includes(response.status) && typeof data?.error === 'string') {
+      fail(response.status, data.error);
+    }
+    if ([404, 405].includes(response.status)) fail(503, 'Сервис чек-листов ещё недоступен в УПП');
+    fail(502, typeof data?.error === 'string' ? data.error : 'УПП не смогла выполнить запрос');
+  }
+  if (!data || typeof data !== 'object') fail(502, 'УПП вернула некорректные данные чек-листа');
+  return json(res, data);
 }
 
 function previewOrder(id) {
@@ -170,6 +279,74 @@ async function getDetails(id) {
   const order = previewOrder(id);
   const files = (await previewFiles(order)).map(({ path, rootPath, ...file }) => file);
   return { order: publicOrder(order), files };
+}
+
+function validPathPart(name) {
+  return !!name && name !== '.' && name !== '..' && name.length <= 255
+    && !/[<>:"/\\|?*\p{Cc}]/u.test(name) && !/[. ]$/.test(name)
+    && !/^(?:con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])(?: *\.|$)/i.test(name);
+}
+
+async function orderFolder(order, group) {
+  const configured = folderRoots.get(group);
+  if (!configured) return null;
+  const sanitize = (number) => number.trim().replaceAll('\\', '^').replaceAll('/', '_');
+  const number = sanitize(order.number);
+  const name = group === 'scan' ? number : `${number} (${sanitize(order.kdNumber)})`;
+  if (!validPathPart(name)) return null;
+  const rootPath = await realpath(configured);
+  const location = await realpath(join(rootPath, name));
+  const actual = relative(rootPath, location);
+  const sameFolder = process.platform === 'win32' ? actual.toLowerCase() === name.toLowerCase() : actual === name;
+  return sameFolder && (await stat(location)).isDirectory() ? location : null;
+}
+
+async function uploadFolders(order) {
+  const folders = [];
+  async function visit(group, folder, path) {
+    const entries = await readdir(folder, { withFileTypes: true });
+    folders.push({ group, path });
+    for (const entry of entries) {
+      if (entry.isDirectory() && !entry.isSymbolicLink() && validPathPart(entry.name)) {
+        await visit(group, join(folder, entry.name), path ? path + '/' + entry.name : entry.name)
+          .catch(() => {}); // A denied subfolder does not hide the rest of the tree.
+      }
+    }
+  }
+  for (const group of folderRoots.keys()) {
+    const path = await orderFolder(order, group).catch(() => null);
+    if (path) await visit(group, path, '').catch(() => {});
+  }
+  return folders;
+}
+
+async function addOrderFile(req, res, order, params) {
+  const group = params.get('group');
+  const folder = params.get('path') ?? '';
+  const name = params.get('name');
+  const segments = folder ? folder.split('/') : [];
+  if (!folderRoots.has(group) || !validPathPart(name) || !segments.every(validPathPart)) {
+    fail(400, 'Недопустимое имя файла или папки');
+  }
+  const rootPath = await orderFolder(order, group).catch(() => null);
+  if (!rootPath) fail(503, 'Папка заказа недоступна для загрузки');
+  const destination = segments.length ? await realpath(join(rootPath, ...segments)).catch(() => null) : rootPath;
+  if (!destination || (segments.length && !inside(rootPath, destination))
+    || !(await stat(destination).catch(() => null))?.isDirectory()) fail(404, 'Папка заказа недоступна');
+  const data = await bytes(req, fileLimit);
+  const staging = await mkdtemp(join(tmpdir(), 'ks3d-upload-'));
+  const stagedFile = join(staging, 'upload');
+  try {
+    await writeFile(stagedFile, data, { flag: 'wx' });
+    await copyFile(stagedFile, join(destination, name), constants.COPYFILE_EXCL);
+  } catch (error) {
+    if (error.code === 'EEXIST') fail(409, 'Файл с таким именем уже есть');
+    fail(503, 'Не удалось записать файл в папку заказа');
+  } finally {
+    await unlink(stagedFile).catch(() => {});
+    await rmdir(staging).catch(() => {});
+  }
+  return json(res, { name, group, path: folder }, 201);
 }
 
 async function readState(id) {
@@ -221,8 +398,59 @@ function checkProject(project) {
   }
 }
 
+async function findPreviewFile(id, file) {
+  const item = (await previewFiles(previewOrder(id))).find((entry) => entry.id === file);
+  if (!item) fail(404, 'Файл отсутствует');
+  const path = await realpath(item.path);
+  if (!inside(item.rootPath, path)) fail(404, 'Файл недоступен');
+  return { ...item, path };
+}
+
+function isOpenableFile(file) {
+  return typeof file.name === 'string' && validPathPart(file.name)
+    && openExtensions.has(extname(file.name).toLowerCase()) && !(file.size > fileLimit);
+}
+
+async function openOrderFile(id, file) {
+  const folder = await mkdtemp(join(tmpdir(), 'ks3d-open-'));
+  const path = join(folder, file.name);
+  const cleanup = async () => {
+    await unlink(path).catch(() => {});
+    await rmdir(folder).catch(() => {});
+  };
+  try {
+    const source = preview
+      ? createReadStream((await findPreviewFile(id, file.id)).path)
+      : (await upp(`orders/${encodeURIComponent(id)}/files/${file.id}`)).body;
+    await pipeline(source, async function* (chunks) {
+      let size = 0;
+      for await (const chunk of chunks) {
+        size += chunk.length;
+        if (size > fileLimit) fail(413, 'Превышен допустимый размер');
+        yield chunk;
+      }
+    }, createWriteStream(path, { flags: 'wx' }));
+    await writeFile(path + ':Zone.Identifier', '[ZoneTransfer]\r\nZoneId=3\r\n');
+    const powerShell = join(env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+    const launcherEnv = Object.fromEntries(Object.entries(env).filter(([key]) => !key.toUpperCase().startsWith('KS3D_')));
+    try {
+      await execFileAsync(powerShell, ['-NoProfile', '-NonInteractive', '-Command',
+        'Start-Process -FilePath $env:KS3D_OPEN_FILE -ErrorAction Stop'], {
+        env: { ...launcherEnv, KS3D_OPEN_FILE: path }, windowsHide: true, timeout: 15_000,
+      });
+    } catch {
+      fail(422, 'Windows не смогла открыть файл. Проверьте программу по умолчанию для этого формата.');
+    }
+  } catch (error) {
+    await cleanup();
+    throw error;
+  }
+  setTimeout(cleanup, 24 * 60 * 60 * 1000).unref();
+}
+
 async function routeApi(req, res, url) {
   if (req.method !== 'GET' && req.headers.origin !== origin) fail(403, 'Источник запроса не разрешён');
+  if (url.pathname === '/api/session/activate' && req.method === 'POST') return signIn(req, res, true);
   if (url.pathname === '/api/session') {
     if (req.method === 'POST') return signIn(req, res);
     if (req.method === 'GET') return json(res, requireSession(req));
@@ -233,8 +461,18 @@ async function routeApi(req, res, url) {
     }
     fail(405, 'Метод не поддерживается');
   }
+  if (url.pathname === '/api/admin/roles' || url.pathname.startsWith('/api/admin/roles/')) {
+    if (requireSession(req).role !== 'admin') fail(403, 'Доступно администратору');
+    const tail = url.pathname.slice('/api/admin/roles'.length);
+    if (!tail && req.method === 'GET') return json(res, accounts.roles());
+    if (!tail && req.method === 'POST') return json(res, await accounts.saveRole(null, await bodyJson(req, 4096) || {}), 201);
+    const match = /^\/([a-z0-9-]+)$/.exec(tail);
+    if (match && req.method === 'PUT') return json(res, await accounts.saveRole(match[1], await bodyJson(req, 4096) || {}));
+    if (match && req.method === 'DELETE') return json(res, await accounts.removeRole(match[1]));
+    fail(405, 'Метод не поддерживается');
+  }
   if (url.pathname === '/api/admin/users' || url.pathname.startsWith('/api/admin/users/')) {
-    requireSession(req, 'admin');
+    if (requireSession(req).role !== 'admin') fail(403, 'Доступно администратору');
     const key = url.pathname.slice('/api/admin/users'.length);
     if (!key && req.method === 'GET') {
       return json(res, url.searchParams.get('backup') === '1' ? accounts.backup() : accounts.list());
@@ -243,6 +481,8 @@ async function routeApi(req, res, url) {
       const patch = await bodyJson(req, 4096) || {};
       return json(res, await accounts.save(patch.login, patch, true), 201);
     }
+    const reissue = /^\/([^/]+)\/code$/.exec(key);
+    if (reissue && req.method === 'POST') return json(res, await accounts.reissue(decodeURIComponent(reissue[1])));
     if (key && req.method === 'PUT') {
       return json(res, await accounts.save(decodeURIComponent(key.slice(1)), await bodyJson(req, 4096) || {}, false));
     }
@@ -251,7 +491,12 @@ async function routeApi(req, res, url) {
   }
   if (!url.pathname.startsWith('/api/tech/')) fail(404, 'Запрос не найден');
   const parts = url.pathname.slice('/api/tech/'.length).split('/').map(decodeURIComponent);
-  const user = requireSession(req, 'admin', 'tech');
+  const user = requireSession(req);
+  requirePermissions(user, 'orders');
+  const canFiles = hasPermission(user, 'orderFiles');
+  const visibleWork = (state) => ({
+    ...summary(state), bazis: hasPermission(user, 'orderModel') ? state.bazis : null,
+  });
   if (parts.length === 1 && parts[0] === 'orders' && req.method === 'GET') {
     const offset = Number(url.searchParams.get('offset') || 0);
     if (!Number.isSafeInteger(offset) || offset < 0 || offset > 100_000) fail(400, 'Некорректный номер страницы');
@@ -261,20 +506,19 @@ async function routeApi(req, res, url) {
       : await (await upp(`orders?offset=${offset}&limit=${limit}`)).json();
     const items = await Promise.all(list.items.map(async (order) => {
       if (!keyPattern.test(order.id)) fail(502, 'УПП вернула некорректный идентификатор заказа');
-      return { ...publicOrder(order), work: summary(await readState(order.id)) };
+      return { ...publicOrder(order), work: visibleWork(await readState(order.id)) };
     }));
     return json(res, { items, nextOffset: list.hasMore ? offset + limit : null });
   }
   const [resource, id, operation, file] = parts;
   if (resource !== 'orders' || !id || !keyPattern.test(id)) fail(404, 'Заказ не найден');
+  if (operation === 'checklist' && parts.length <= 4) return orderChecklist(req, res, url, id, file, user);
 
   if (req.method === 'GET' && operation === 'files' && parts.length === 4 && filePattern.test(file)) {
+    requirePermissions(user, 'orderFiles');
     if (preview) {
-      const item = (await previewFiles(previewOrder(id))).find((entry) => entry.id === file);
-      if (!item) fail(404, 'Файл отсутствует');
-      const path = await realpath(item.path);
-      if (!inside(item.rootPath, path)) fail(404, 'Файл недоступен');
-      return sendFile(res, path, item.name);
+      const item = await findPreviewFile(id, file);
+      return sendFile(res, item.path, item.name);
     }
     const response = await upp(`orders/${encodeURIComponent(id)}/files/${file}`);
     res.writeHead(200, {
@@ -284,8 +528,36 @@ async function routeApi(req, res, url) {
     return pipeline(response.body, res);
   }
 
+  if (operation === 'files') {
+    if (req.method === 'PUT') requirePermissions(user, 'orderFiles', 'orderUpload');
+    if (req.method === 'POST') requirePermissions(user, 'orderFiles', 'orderOpenFile');
+  }
+  if (operation === 'scene' && req.method === 'PUT') requirePermissions(user, 'orderScene', 'orderSave');
+  if (operation === 'status' && req.method === 'PUT') requirePermissions(user, 'orderStatus');
+  if (operation === 'bazis' && req.method === 'GET') requirePermissions(user, 'orderModel');
+  if (operation === 'bazis' && req.method === 'PUT') requirePermissions(user, 'orderScene', 'orderAttach');
   const details = await getDetails(id);
-  if (req.method === 'GET' && parts.length === 2) return json(res, { ...details, work: await readState(id) });
+  if (req.method === 'GET' && parts.length === 2) {
+    const showFolders = canFiles && url.searchParams.get('folders') === '1';
+    const folders = showFolders && hasPermission(user, 'orderUpload') ? await uploadFolders(details.order) : undefined;
+    const canOpen = showFolders && hasPermission(user, 'orderOpenFile') && canOpenOnWindows && req.headers.host === localOrigin.host;
+    const files = canFiles ? details.files.map((entry) => ({ ...entry, canOpen: canOpen && isOpenableFile(entry) })) : [];
+    const state = await readState(id);
+    const work = { ...visibleWork(state), project: hasPermission(user, 'orderScene') ? state.project : null };
+    return json(res, { order: details.order, fileErrors: canFiles ? details.fileErrors : undefined, files, uploadFolders: folders, work });
+  }
+  if (operation === 'files' && parts.length === 5 && parts[4] === 'open' && req.method === 'POST') {
+    if (!canOpenOnWindows || req.headers.host !== localOrigin.host) fail(403, 'Открытие доступно при локальном запуске Keystone в Windows');
+    if (!filePattern.test(file)) fail(404, 'Файл отсутствует');
+    const item = details.files.find((entry) => entry.id === file);
+    if (!item) fail(404, 'Файл отсутствует');
+    if (!isOpenableFile(item)) fail(422, 'Этот файл доступен для скачивания.');
+    await openOrderFile(id, item);
+    return json(res, { opened: true });
+  }
+  if (operation === 'files' && parts.length === 3 && req.method === 'PUT') {
+    return addOrderFile(req, res, details.order, url.searchParams);
+  }
   if (operation === 'scene' && parts.length === 3 && req.method === 'PUT') {
     const { project, revision } = await bodyJson(req) || {};
     checkProject(project);
@@ -293,7 +565,7 @@ async function routeApi(req, res, url) {
       if (JSON.stringify(project) === JSON.stringify(state.project)) return state;
       return { ...state, sceneRevision: state.sceneRevision + 1, project, status: state.status === 'deferred' ? 'deferred' : 'working' };
     });
-    return json(res, result);
+    return json(res, visibleWork(result));
   }
   if (operation === 'status' && parts.length === 3 && req.method === 'PUT') {
     const { status, revision } = await bodyJson(req, 4096) || {};
@@ -304,7 +576,7 @@ async function routeApi(req, res, url) {
       }
       return status === state.status ? state : { ...state, status };
     });
-    return json(res, result);
+    return json(res, visibleWork(result));
   }
   if (operation === 'bazis' && parts.length === 3) {
     if (req.method === 'GET') {
@@ -326,7 +598,7 @@ async function routeApi(req, res, url) {
         catch (error) { if (error.code !== 'EEXIST') throw error; }
         return { ...state, bazis: { key, name, size: data.length, sceneRevision: state.sceneRevision } };
       });
-      return json(res, result);
+      return json(res, visibleWork(result));
     }
   }
   fail(404, 'Запрос не найден');

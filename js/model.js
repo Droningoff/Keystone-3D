@@ -508,9 +508,37 @@ export function moduleLocalSize(m) {
   return { w: +m.p.width, h: +m.p.height, d: +m.p.depth + frontT(m), elev: +m.p.elev || 0 };
 }
 
-export function moduleFootprint(m) {
+export function moduleTransition(m) {
+  const { corner, width: w, depth: d } = m.p;
+  if (!isOutlineModule(m) || !corner || !['left', 'right'].includes(corner.side)
+    || ![corner.width, corner.depth, corner.offset].every(Number.isFinite)
+    || corner.width <= 0 || corner.depth <= 0 || !(w > 0) || !(d > 0)) return null;
+  const width = Math.min(corner.width, w);
+  const offset = Math.max(0, Math.min(corner.offset, w - width));
+  const x = corner.side === 'left' ? w - width - offset : offset;
+  return { x, z: +d, w: width, d: corner.depth };
+}
+
+export function moduleLocalFootprint(m) {
   const { w, d } = moduleLocalSize(m);
-  return [[0, 0], [w, 0], [w, d], [0, d]].map(([x, z]) => localToWorld(m, x, 0, z));
+  const transition = moduleTransition(m);
+  if (!transition) return [[0, 0], [w, 0], [w, d], [0, d]];
+  const { x, w: width, d: extra } = transition;
+  return [[0, 0], [w, 0], ...(x + width < w ? [[w, d], [x + width, d]] : []),
+    [x + width, d + extra], [x, d + extra], ...(x > 0 ? [[x, d], [0, d]] : [])];
+}
+
+export function moduleFootprint(m) {
+  return moduleLocalFootprint(m).map(([x, z]) => localToWorld(m, x, 0, z));
+}
+
+function moduleRectangles(m) {
+  const { w, d } = moduleLocalSize(m);
+  const transition = moduleTransition(m);
+  const parts = [{ x: 0, z: 0, w, d }];
+  if (transition) parts.push(transition);
+  return parts.map(({ x, z, w, d }) => [[x, z], [x + w, z], [x + w, z + d], [x, z + d]]
+    .map(([lx, lz]) => localToWorld(m, lx, 0, lz)));
 }
 
 export function moduleHitsObstacle(m, ob) {
@@ -520,7 +548,7 @@ export function moduleHitsObstacle(m, ob) {
   const pose = { x: +ob.x + w / 2, z: +ob.z + d / 2, rot: +ob.rot || 0 };
   const obstacle = [[-w / 2, -d / 2], [w / 2, -d / 2], [w / 2, d / 2], [-w / 2, d / 2]]
     .map(([x, z]) => localToWorld(pose, x, 0, z));
-  return footprintsOverlap(moduleFootprint(m), obstacle);
+  return moduleRectangles(m).some((rect) => footprintsOverlap(rect, obstacle));
 }
 
 function footprintsOverlap(a, b) {
@@ -537,12 +565,11 @@ function footprintsOverlap(a, b) {
 }
 
 export function moduleBox(m) {
-  const { w, h, d, elev } = moduleLocalSize(m);
-  const corners = [[0, elev, 0], [w, elev, 0], [0, elev + h, 0], [w, elev + h, 0], [0, elev, d], [w, elev, d], [0, elev + h, d], [w, elev + h, d]]
-    .map(([x, y, z]) => localToWorld(m, x, y, z));
+  const { h, elev } = moduleLocalSize(m);
+  const corners = moduleFootprint(m);
   return {
     x1: Math.min(...corners.map((p) => p.x)), x2: Math.max(...corners.map((p) => p.x)),
-    y1: Math.min(...corners.map((p) => p.y)), y2: Math.max(...corners.map((p) => p.y)),
+    y1: elev, y2: elev + h,
     z1: Math.min(...corners.map((p) => p.z)), z2: Math.max(...corners.map((p) => p.z)),
   };
 }
@@ -574,9 +601,27 @@ export function moduleWallClearance(room, m, edgeIndex = null) {
   return best;
 }
 
+export function moduleNumbers(modules) {
+  const sourceNumbers = modules.map(({ ekkdLabelNumber }) =>
+    Number.isSafeInteger(ekkdLabelNumber) && ekkdLabelNumber > 0 ? ekkdLabelNumber : null);
+  const maxSource = sourceNumbers.reduce((max, number) => Math.max(max, number ?? 0), 0);
+  let next = maxSource + 1;
+  if (maxSource <= Number.MAX_SAFE_INTEGER - modules.length) {
+    return sourceNumbers.map((number) => number ?? next++);
+  }
+  const occupied = new Set(sourceNumbers);
+  next = 1;
+  return sourceNumbers.map((number) => {
+    if (number != null) return number;
+    while (occupied.has(next)) next++;
+    return next++;
+  });
+}
+
 // Панели остаются в локальных координатах модуля; трансформ — во вьюере и в скрипте Базиса.
 export function buildProject(prj) {
   const items = [];
+  const numbers = moduleNumbers(prj.modules);
   prj.modules.forEach((m, idx) => {
     const g = genModule(m, prj.settings);
     const panels = [], removed = [];
@@ -591,7 +636,7 @@ export function buildProject(prj) {
       q.openAmt = m.open?.[p.key] ?? 0;
       panels.push(q);
     }
-    items.push({ module: m, index: idx + 1, title: moduleTitle(m), panels, extras: g.extras, hw: g.hw, removed });
+    items.push({ module: m, index: idx + 1, number: numbers[idx], title: moduleTitle(m), panels, extras: g.extras, hw: g.hw, removed });
   });
 
   // Ручные столешницы занимают место автоматических над исходными модулями.
@@ -646,10 +691,10 @@ export function buildProject(prj) {
     }
   }
   for (const top of manualTops) pushTop(top, true);
-  return { items, issues: validate(prj, items) };
+  return { items, cornices: prj.cornices || [], issues: validate(prj, numbers) };
 }
 
-export function validate(prj) {
+export function validate(prj, numbers = moduleNumbers(prj.modules)) {
   const issues = [];
   const mods = prj.modules;
   const room = prj.room;
@@ -659,7 +704,7 @@ export function validate(prj) {
   const ov = (a1, a2, b1, b2) => Math.min(a2, b2) - Math.max(a1, b1) > 0.5;
   const clearance = +(room.fit?.wallCabClearance ?? 40);
   mods.forEach((m, i) => {
-    const b = moduleBox(m), n = i + 1;
+    const b = moduleBox(m), n = numbers[i];
     const corners = isOutlineModule(m) ? moduleFootprint(m) : [
       { x: b.x1, z: b.z1 }, { x: b.x2, z: b.z1 },
       { x: b.x1, z: b.z2 }, { x: b.x2, z: b.z2 },
@@ -690,8 +735,9 @@ export function validate(prj) {
     for (let j = i + 1; j < mods.length; j++) {
       const c = moduleBox(mods[j]);
       const overlap = ov(b.x1, b.x2, c.x1, c.x2) && ov(b.y1, b.y2, c.y1, c.y2) && ov(b.z1, b.z2, c.z1, c.z2);
-      if (overlap && ((!isOutlineModule(m) && !isOutlineModule(mods[j])) || footprintsOverlap(moduleFootprint(m), moduleFootprint(mods[j]))))
-        issues.push({ level: 'error', moduleId: m.id, text: `Модули ${n} и ${j + 1} пересекаются` });
+      if (overlap && ((!isOutlineModule(m) && !isOutlineModule(mods[j]))
+        || moduleRectangles(m).some((a) => moduleRectangles(mods[j]).some((b) => footprintsOverlap(a, b)))))
+        issues.push({ level: 'error', moduleId: m.id, text: `Модули ${n} и ${numbers[j]} пересекаются` });
     }
     for (const op of room.openings || []) {
       if (isOutlineModule(m) && op.edgeIndex != null) {
@@ -704,7 +750,7 @@ export function validate(prj) {
         const start = { x: s.x1 + tx * off, z: s.z1 + tz * off };
         const end = { x: start.x + tx * width, z: start.z + tz * width };
         const inward = (p) => ({ x: p.x - s.nx * 40, z: p.z - s.nz * 40 });
-        if (width > 0 && footprintsOverlap(corners, [start, end, inward(end), inward(start)])) {
+        if (width > 0 && moduleRectangles(m).some((rect) => footprintsOverlap(rect, [start, end, inward(end), inward(start)]))) {
           issues.push({ level: 'warn', moduleId: m.id, text: `Модуль ${n} перекрывает ${op.type === 'door' ? 'дверь' : 'окно'}` });
         }
         continue;
@@ -729,22 +775,51 @@ export function validate(prj) {
   return issues;
 }
 
+function constrainOutlineMove(room, m, destination, tolerance) {
+  const { h, elev } = moduleLocalSize(m);
+  const footprint = moduleFootprint({ ...m, x: 0, z: 0 });
+  const fits = ({ x, z }) => volumeFootprintInsideRoom(room,
+    footprint.map((p) => ({ x: p.x + x, z: p.z + z })), elev, elev + h, 0.1);
+  const x = +m.x, z = +m.z;
+  const dx = destination.x - x, dz = destination.z - z;
+  const distance = Math.hypot(dx, dz);
+  if (distance < 0.01) return destination;
+  const at = (step) => ({ x: x + dx * (step / distance), z: z + dz * (step / distance) });
+  const inside = fits(destination);
+  // Продлеваем ход вдоль гизмо на допуск привязки и останавливаем габарит в точке контакта.
+  let low = inside ? distance : 0;
+  let high = inside ? distance + tolerance : distance;
+  if (inside ? fits(at(high)) : !fits({ x, z })) return destination;
+  while (high - low > 0.01) {
+    const middle = (low + high) / 2;
+    if (fits(at(middle))) low = middle;
+    else high = middle;
+  }
+  return at(low);
+}
+
 export function snapPos(prj, moduleId, x, z, tol = 40) {
   const m = prj.modules.find((q) => q.id === moduleId);
   if (!m) return { x, z };
   const { w, d } = moduleLocalSize(m);
   const L = prj.room.length, D = prj.room.depth;
-  const candsX = [0, L - w], candsZ = [0, D - d];
+  const outline = isOutlineModule(m);
+  const box = outline ? moduleBox(m) : { x1: +m.x, x2: +m.x + w, z1: +m.z, z2: +m.z + d };
+  const candsX = outline ? [] : [0, L - w], candsZ = outline ? [] : [0, D - d];
   for (const o of prj.modules) {
     if (o.id === moduleId) continue;
     if (Math.abs((+o.rot || 0) - (+m.rot || 0)) > 1) continue;
     const ob = moduleBox(o);
-    candsX.push(ob.x2, ob.x1 - w);
-    candsZ.push(ob.z2, ob.z1 - d);
+    candsX.push(ob.x2 - (box.x1 - m.x), ob.x1 - (box.x2 - m.x));
+    candsZ.push(ob.z2 - (box.z1 - m.z), ob.z1 - (box.z2 - m.z));
   }
   let bx = x, bz = z, dx = tol, dz = tol;
   for (const c of candsX) { const d0 = Math.abs(c - x); if (d0 < dx) { dx = d0; bx = c; } }
   for (const c of candsZ) { const d0 = Math.abs(c - z); if (d0 < dz) { dz = d0; bz = c; } }
+  if (outline) return constrainOutlineMove(prj.room, m, {
+    x: Math.abs(x - m.x) > 0.001 ? bx : x,
+    z: Math.abs(z - m.z) > 0.001 ? bz : z,
+  }, tol);
   let sx = Math.round(clamp(bx, 0, Math.max(0, L - w)));
   let sz = Math.round(clamp(bz, 0, Math.max(0, D - d)));
   if (isAdvanced(prj.room)) {

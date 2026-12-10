@@ -1,5 +1,7 @@
 // UI редактора помещения: свойства стены, план SVG, каталог конструкций.
 import { cornerAngleDeg } from './roomGeom.js?v=20261127n';
+import { moduleLocalFootprint, moduleTransition } from './model.js?v=20261210b';
+import { outlineSupports } from './sceneParts.js?v=20261210c';
 
 function el(html) {
   const t = document.createElement('template');
@@ -15,6 +17,40 @@ export const CTOR_ICONS = {
   column: `<svg viewBox="0 0 48 48" xmlns="http://www.w3.org/2000/svg"><rect x="16" y="8" width="16" height="32" fill="#c8c2b6" stroke="#5c574f" stroke-width="2"/><rect x="12" y="6" width="24" height="5" fill="#a89f90" stroke="#5c574f" stroke-width="1.5"/><rect x="12" y="37" width="24" height="5" fill="#a89f90" stroke="#5c574f" stroke-width="1.5"/></svg>`,
   beam: `<svg viewBox="0 0 48 48" xmlns="http://www.w3.org/2000/svg"><rect x="4" y="18" width="40" height="10" rx="1" fill="#b0a090" stroke="#6b5e4e" stroke-width="2"/><rect x="6" y="14" width="6" height="6" fill="#8a7a68"/><rect x="36" y="14" width="6" height="6" fill="#8a7a68"/></svg>`,
 };
+
+export function outlinePreview(module) {
+  const { width, height, depth } = module.p;
+  const outline = moduleLocalFootprint(module);
+  const transition = moduleTransition(module);
+  const { legs, plinth, lift } = outlineSupports(module);
+  const reach = Math.max(...outline.map(([, z]) => z));
+  const scale = Math.min(42 / (width + reach * 0.45), 40 / (height + reach * 0.27));
+  const x0 = (48 - (width - reach * 0.45) * scale) / 2;
+  const y0 = (48 + (height - reach * 0.27) * scale) / 2;
+  const project = ([x, z], h) => [x0 + (x - z * 0.45) * scale, y0 + (z * 0.27 - h) * scale]
+    .map((coord) => coord.toFixed(2)).join(',');
+  const base = lift ? Math.max(lift, 5 / scale) : 0;
+  const polygon = (points, fill) => `<polygon points="${points.join(' ')}" fill="${fill}"/>`;
+  const face = (a, b, low, high, fill) =>
+    polygon([project(a, high), project(b, high), project(b, low), project(a, low)], fill);
+  const sides = outline.map((a, i) => [a, outline[(i + 1) % outline.length]])
+    .filter(([a, b]) => b[0] < a[0] || b[1] > a[1])
+    .sort(([a, b], [c, d]) => a[0] + a[1] + b[0] + b[1] - c[0] - c[1] - d[0] - d[1]);
+  // Опоры показаны крупнее для читаемости в маленьких карточках.
+  const supports = legs.map(({ x, z }) =>
+    `<polyline points="${project([x, z], 1 / scale)} ${project([x, z], base)}" stroke-width="2" stroke-linecap="round"/>`);
+  if (plinth) supports.push(face([0, plinth.z], [width, plinth.z], 1 / scale, base, 'var(--ui-muted)'));
+  const shell = sides.map(([a, b]) => face(a, b, base, height, a[1] > depth || b[1] > depth
+    ? 'var(--ui-accent-hover)' : a[0] === b[0] ? 'var(--brand-green)' : 'var(--brand-grey)'));
+  const top = polygon(outline.map((point) => project(point, height)), 'var(--ui-selected)');
+  const transitionTop = transition ? polygon([
+    [transition.x, transition.z], [transition.x + transition.w, transition.z],
+    [transition.x + transition.w, transition.z + transition.d], [transition.x, transition.z + transition.d],
+  ].map((point) => project(point, height)), 'var(--brand-green)') : '';
+  return `<svg viewBox="0 0 48 48" aria-hidden="true"><g stroke="var(--brand-olive)" stroke-width="1" stroke-linejoin="round">
+    ${supports.join('')}${shell.join('')}${top}${transitionTop}
+  </g></svg>`;
+}
 
 /** Простой modal-prompt внутри страницы. */
 export function showRoomPrompt({ title, fields, okLabel = 'Применить' }) {
